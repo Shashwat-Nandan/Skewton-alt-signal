@@ -78,9 +78,9 @@ class SessionView:
     previous_front: Optional[date]
     front_expiry: Optional[date]
     names: Dict[str, NameSurface]
-    # Some quotes failed (a rate limit mid-round, a failed chain round). The
-    # names that priced are still marked; the runner counts the pass as an
-    # error so a window of failures reaches the silent-fail alert.
+    # Some quotes failed (a rate limit, a failed chain round, most spots
+    # missing). The runner does not act on such a view (act_on_view) and counts
+    # the pass as an error.
     incomplete: bool = False
 
     @property

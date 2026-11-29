@@ -612,7 +612,12 @@ class KotakNeoClient:
                 seg = str(row.get("exchange") or row.get("exchange_segment") or "").lower()
                 by_token[(seg, tok)] = row
             for key, seg, tok in batch:
-                row = by_token.get((seg.lower(), str(tok))) or by_token.get(("", str(tok)))
+                row = by_token.get((seg.lower(), str(tok)))
+                # A row with no exchange field matches by token alone only in a
+                # one-key request: a batch mixes nse_cm and nse_fo, whose token
+                # numbers are separate spaces and can collide.
+                if row is None and len(batch) == 1:
+                    row = by_token.get(("", str(tok)))
                 # The unmatched-row fallbacks are for a one-key request, whose
                 # response shape varies. In a batch they would hand a key with
                 # no row of its own another contract's price.

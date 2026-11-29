@@ -12,10 +12,15 @@ not have first, and a failed batch fell back to one call per key.
 - [x] `KotakNeoClient.quote(omit_missing=True)` leaves out keys with no LTP:
       one request per 40 keys however many strikes have not printed. Default
       unchanged for the order path.
-- [x] `safe_quote` re-sends only around a key naming no scrip
-      (`BrokerScripMissingError`, at most 5), warns with a count of unpriced
-      keys, and lets a 429 propagate after one call.
-- [x] A failed chain round no longer drops the held book's mark.
+- [x] `omit_missing` also leaves out a key naming no scrip
+      (`BrokerScripMissingError`, a sibling of `BrokerQuoteMissingError`), at no
+      request. `safe_quote` stops at the first failed request, keeps what priced
+      and returns the error; never-asked keys are logged apart from unpriced ones.
+- [x] An incomplete view (a failed round, a failed chain, most spots missing)
+      acts on nothing and counts as an error; the chain is not sent after a
+      failed first round.
+- [x] `quote()` matches a row by token alone, or takes the only row or the whole
+      payload, only for a one-key request: a batch never gets a sibling's price.
 - [x] The tick recorder fails the pass on an unknown scrip instead of setting it
       aside as "no LTP".
 - [ ] Owner review; deploy before the next 14:55 run.

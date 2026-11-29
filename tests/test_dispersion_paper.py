@@ -889,12 +889,67 @@ def test_unknown_scrips_cost_nothing_and_a_missing_spot_falls_back_to_the_future
     call. A cash name in another series (say -BE) is no reason to drop the
     close: the spot falls back to the future, as before."""
     rows, prices, book, names = _held_names(10)
-    unknown = {f"NSE:N{i:02d}" for i in range(6)}
+    unknown = {f"NSE:N{i:02d}" for i in range(3)}
     client = _CountingClient(rows, prices, unknown=unknown)
     view = _close_view(client, names, [book])
     assert len(client.calls) == 1 and not view.incomplete
     assert view.names["N02"].spot == view.names["N02"].future_price == 100.0
     assert view.names["N08"].spot == 99.0
+
+
+def test_most_spots_missing_is_a_broken_master_not_illiquidity(caplog):
+    """A scrip-master format change can drop every cash name. Marking and
+    settling the whole book against futures, with the pass reported "ok", would
+    hide it."""
+    rows, prices, book, names = _held_names(10)
+    client = _CountingClient(rows, prices, unknown={f"NSE:N{i:02d}" for i in range(6)})
+    with caplog.at_level("ERROR"):
+        view = _close_view(client, names, [book])
+    assert view.incomplete
+    assert any("scrip master" in r.message for r in caplog.records)
+
+
+def test_no_chain_round_after_a_failed_first_round():
+    """Those requests would go straight into the rate limit that failed it."""
+    # 21 futures and 21 spots: the first request (40 keys) prices most spots,
+    # the second fails. Bands exist, so only the guard stops the chain round.
+    rows, prices, _, names = _held_names(20, chain=True)
+    client = _CountingClient(rows, prices, fail_on_call=2)
+    view = _close_view(client, names, [None], roll=True)
+    assert view.incomplete and len(client.calls) == 2
+    assert not any(k.endswith(("CE", "PE")) for c in client.calls for k in c)
+
+
+class _Book:
+    def __init__(self):
+        self.name, self.book, self.closes = "b", None, 0
+
+    def on_close(self, view):
+        self.closes += 1
+
+
+def test_an_incomplete_view_acts_on_nothing():
+    """A hedge or settlement on futures standing in for spots is committed for
+    the session, and an entry on part of the basket is recorded as the month's
+    trade; the next minute's complete view could not redo either."""
+    from runners.run_paper_dispersion import act_on_view
+    from strategies.dispersion_paper import SessionView
+    books = [_Book(), _Book()]
+    partial = SessionView(date(2026, 11, 30), None, None, {}, incomplete=True)
+    assert act_on_view(partial, books, date(2026, 11, 30)) == "error"
+    assert [b.closes for b in books] == [0, 0]
+    whole = SessionView(date(2026, 11, 30), None, None, {})
+    assert act_on_view(whole, books, date(2026, 11, 30)) == "ok"
+    assert [b.closes for b in books] == [1, 1]
+
+
+def test_the_log_tells_a_rate_limit_from_unpriced_keys(caplog):
+    rows, prices, book, names = _held_names(50)
+    client = _CountingClient(rows, prices, rate_limited=True)
+    with caplog.at_level("WARNING"):
+        _close_view(client, names, [book])
+    assert any("not asked" in r.message for r in caplog.records)
+    assert not any("have no price" in r.message for r in caplog.records)
 
 
 def test_a_failed_chain_round_still_marks_the_held_book_and_fails_the_pass():

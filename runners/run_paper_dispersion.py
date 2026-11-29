@@ -303,18 +303,23 @@ def safe_quote(client, keys: Sequence[str], what: str = "quotes") -> tuple:
     ordered = list(dict.fromkeys(k for k in keys if k))
     out: dict = {}
     error: Optional[Exception] = None
+    asked = 0
     for i in range(0, len(ordered), QUOTE_MAX_SYMBOLS):
         try:
             out.update(client.quote(ordered[i:i + QUOTE_MAX_SYMBOLS], omit_missing=True))
+            asked = min(i + QUOTE_MAX_SYMBOLS, len(ordered))
         except Exception as e:                                # noqa: BLE001
             error = e
             logger.error("%s: quote request failed, %d of %d keys not asked: %s",
-                         what, len(ordered) - i, len(ordered), e)
+                         what, len(ordered) - asked, len(ordered), e)
             break
-    unpriced = [k for k in ordered if _ltp(out.get(k)) is None]
+    # Keys that were asked and came back without a price; never-asked keys are
+    # in the error line above, not here, so a rate limit does not read as
+    # illiquid strikes.
+    unpriced = [k for k in ordered[:asked] if _ltp(out.get(k)) is None]
     if unpriced:
-        logger.warning("%s: %d of %d keys have no price (e.g. %s)", what,
-                       len(unpriced), len(ordered), ", ".join(unpriced[:5]))
+        logger.warning("%s: %d of %d keys asked have no price or no scrip (e.g. %s)",
+                       what, len(unpriced), asked, ", ".join(unpriced[:5]))
     return out, error
 
 
@@ -452,6 +457,16 @@ def build_session_view(client, session: date, previous: Optional[date],
     keys += [_spot_key(sym) for sym in seen]
     quoted, error = safe_quote(client, keys, "futures and spots")
     incomplete = error is not None
+    spot_keys = [_spot_key(sym) for sym in seen]
+    missing_spots = [k for k in spot_keys if _ltp(quoted.get(k)) is None]
+    if error is None and spot_keys and len(missing_spots) * 2 > len(spot_keys):
+        # Most cash spots absent at the close is not illiquidity: a scrip-master
+        # format change or a symbol mapping that broke. Acting would mark and
+        # settle the whole book against futures with nothing said.
+        logger.error("%d of %d spots have no price or no scrip — the NSE scrip "
+                     "master or the symbol mapping looks wrong; not acting",
+                     len(missing_spots), len(spot_keys))
+        incomplete = True
     names: Dict[str, NameSurface] = {}
     bands: Dict[str, List[tuple]] = {}
     for sym in seen:
@@ -470,16 +485,16 @@ def build_session_view(client, session: date, previous: Optional[date],
             future_lot=int(fut["lot_size"]) if fut is not None else 0,
             future_symbol=fut_sym, option_symbols={}, option_lot=opt_lot,
         )
-    if bands:
+    if bands and not incomplete:
+        # Never after a failed first round: those requests would go straight
+        # into the rate limit that failed it.
         chain_keys = [f"NFO:{s}" for band in bands.values() for _, ce, pe in band for s in (ce, pe)]
         chain, chain_error = safe_quote(client, chain_keys, "entry chain")
         if chain_error is not None:
-            # The held book's futures and spots are already in hand: mark them.
             # A partial chain could build the entry from a part of the basket,
-            # so none is used: the flat book builds no entry this pass and the
-            # roll retries next minute. The pass counts as an error, so a whole
-            # window of failures reaches the silent-fail alert instead of the
-            # month's entry passing unnoticed.
+            # so none is used. The view is incomplete, so nothing acts this pass
+            # and the roll retries next minute; a whole window of failures
+            # reaches the silent-fail alert.
             incomplete, chain = True, None
         for sym, band in (bands.items() if chain is not None else ()):
             quotes, opt_symbols = _chain_quotes(chain, band)
@@ -488,6 +503,32 @@ def build_session_view(client, session: date, previous: Optional[date],
         session=session, previous_front=previous, front_expiry=front, names=names,
         incomplete=incomplete,
     )
+
+
+def act_on_view(view: SessionView, books, today: date) -> str:
+    """Hand the close to each book, or not at all. An incomplete view (a quote
+    round failed, or most spots are missing) acts on nothing: a hedge or a
+    settlement on futures standing in for spots is committed for the session,
+    and an entry on part of the basket is recorded as that month's trade, so the
+    next minute's complete view could not redo either. That pass is an error and
+    the window retries; a window of failures reaches the silent-fail alert."""
+    if view.incomplete:
+        logger.error("close view incomplete: no book acted; retrying next pass")
+        return "error"
+    outcome = "ok"
+    # One book failing must not stop the other's hedge or settlement.
+    for strategy in books:
+        try:
+            logger.info(
+                "[%s] close %s previous_front=%s front=%s roll=%s open=%s",
+                strategy.name, today, view.previous_front, view.front_expiry,
+                view.is_roll, strategy.book.expiry if strategy.book else None,
+            )
+            strategy.on_close(view)
+        except Exception:                                     # noqa: BLE001
+            logger.exception("[%s] close failed", strategy.name)
+            outcome = "error"
+    return outcome
 
 
 def market_client(config_path: str):
@@ -648,24 +689,7 @@ def main(argv=None) -> int:
             except Exception:                                 # noqa: BLE001
                 logger.exception("close view failed — no book acted")
                 return "error"
-            outcome = "ok"
-            # One book failing must not stop the other's hedge or settlement.
-            for strategy in books:
-                try:
-                    logger.info(
-                        "[%s] close %s previous_front=%s front=%s roll=%s open=%s",
-                        strategy.name, today, view.previous_front, view.front_expiry,
-                        view.is_roll, strategy.book.expiry if strategy.book else None,
-                    )
-                    strategy.on_close(view)
-                except Exception:                             # noqa: BLE001
-                    logger.exception("[%s] close failed", strategy.name)
-                    outcome = "error"
-            if view.incomplete:
-                logger.error("close view incomplete: some quotes failed; marked "
-                             "what priced")
-                outcome = "error"
-            return outcome
+            return act_on_view(view, books, today)
 
         def account(outcome: str) -> None:
             nonlocal code

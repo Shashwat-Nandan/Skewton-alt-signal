@@ -586,9 +586,12 @@ class TestKotakClient:
 
         client = self._client()
         client._scrip_csv_text = lambda segment: ""
-        with pytest.raises(BrokerOrderError) as err:
-            client.quote(["NSE:ITC"])
-        assert not isinstance(err.value, BrokerQuoteMissingError)
+        from core.broker.errors import BrokerScripMissingError
+
+        for omit in (False, True):
+            with pytest.raises(BrokerOrderError) as err:
+                client.quote(["NSE:ITC"], omit_missing=omit)
+            assert not isinstance(err.value, (BrokerQuoteMissingError, BrokerScripMissingError))
 
     def test_omit_missing_returns_what_printed_in_one_request(self):
         """The default still fails the call, as the order path expects."""
@@ -652,6 +655,27 @@ class TestKotakClient:
                                         BrokerScripMissingError)
         assert issubclass(BrokerScripMissingError, BrokerOrderError)
         assert not issubclass(BrokerScripMissingError, BrokerQuoteMissingError)
+
+    def test_a_row_with_no_exchange_is_not_matched_by_token_in_a_batch(self):
+        """nse_cm and nse_fo token numbers are separate spaces and can collide:
+        in a batch mixing both, a token-only match could swap two prices."""
+        from core.broker.errors import BrokerQuoteMissingError
+
+        client = self._client()
+        client._instruments_by_exchange["NFO"] = [
+            {"instrument_token": 777, "tradingsymbol": "ITC25SEPFUT", "name": "ITC",
+             "instrument_type": "FUT", "lot_size": 1600, "exchange": "NFO"}]
+        client._instruments_by_exchange["NSE"] = [
+            {"instrument_token": 777, "tradingsymbol": "ITC", "name": "ITC",
+             "instrument_type": "EQ", "lot_size": 1, "exchange": "NSE"}]
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = [{"exchange_token": "777", "ltp": "410.5"}]   # no exchange
+        client.session.request.return_value = resp
+        assert client.quote(["NFO:ITC25SEPFUT", "NSE:ITC"], omit_missing=True) == {}
+        with pytest.raises(BrokerQuoteMissingError):
+            client.quote(["NFO:ITC25SEPFUT", "NSE:ITC"])
+        assert client.quote(["NSE:ITC"])["NSE:ITC"]["last_price"] == 410.5
 
     def test_quote_depth_is_kite_shaped_numbers(self):
         client = self._client()
