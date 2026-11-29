@@ -488,3 +488,19 @@ def test_the_no_op_line_is_logged_once(monkeypatch, tmp_path, capsys):
     finally:
         root.removeHandler(extra)
     assert capsys.readouterr().err.count("No-op") == 1
+def test_an_unknown_scrip_fails_the_pass_instead_of_being_set_aside():
+    """A wrong symbol or a stale master is not an illiquid strike. Set aside as
+    "no LTP", it would vanish from every tape without anyone told."""
+    from core.broker.errors import BrokerScripMissingError
+
+    class _Client:
+        calls = 0
+
+        def quote(self, keys):
+            _Client.calls += 1
+            raise BrokerScripMissingError("No Kotak scrip token", keys[0])
+
+    dead = set()
+    with pytest.raises(BrokerScripMissingError):
+        tc._poll_quotes(_Client(), PAIRS, dead)
+    assert not dead and _Client.calls == 1

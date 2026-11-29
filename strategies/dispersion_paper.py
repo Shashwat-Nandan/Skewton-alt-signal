@@ -78,6 +78,10 @@ class SessionView:
     previous_front: Optional[date]
     front_expiry: Optional[date]
     names: Dict[str, NameSurface]
+    # Some quotes failed (a rate limit, a failed chain round, most spots
+    # missing). The runner does not act on such a view (act_on_view) and counts
+    # the pass as an error.
+    incomplete: bool = False
 
     @property
     def is_roll(self) -> bool:

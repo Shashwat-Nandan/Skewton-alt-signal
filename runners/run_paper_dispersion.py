@@ -34,6 +34,7 @@ import os
 import re
 import signal
 import sys
+from dataclasses import replace
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence
@@ -41,6 +42,7 @@ from typing import Dict, List, Mapping, Optional, Sequence
 import pandas as pd
 from dotenv import load_dotenv
 
+from core.broker.kotak import QUOTE_MAX_SYMBOLS
 from core.data_cache_io import find_tables, read_table, table_columns
 from core.runner_common import (
     require_trading_day,
@@ -284,26 +286,38 @@ def previous_front(raw_dir: Path, session: date, universe: Sequence[str],
     return None
 
 
-def safe_quote(client, keys: Sequence[str]) -> dict:
-    """Quote in batches of 50. A key with no last price is dropped, not fatal.
+def safe_quote(client, keys: Sequence[str], what: str = "quotes") -> tuple:
+    """(prices, error or None), one request per QUOTE_MAX_SYMBOLS keys.
 
-    Kotak's quote() raises when any key in the batch has no LTP, which would
-    otherwise throw away the strikes that did print.
-    """
+    Kotak leaves out a key with no last price or no scrip (omit_missing), at no
+    extra request: on a roll day many single-stock strikes have not printed, and
+    dropping them one failed call at a time was a call per strike. On any error,
+    a rate limit above all, no further request is sent; the prices already in
+    hand are kept and the error is returned (the old fallback re-sent every key
+    of a failed batch on its own: 547 429s on 2026-11-18). This runner sends its
+    own chunks, not one call over all keys, so a failure keeps what priced.
+    Absent keys are counted in one warning."""
     ordered = list(dict.fromkeys(k for k in keys if k))
     out: dict = {}
-    for i in range(0, len(ordered), 50):
-        chunk = ordered[i:i + 50]
+    error: Optional[Exception] = None
+    asked = 0
+    for i in range(0, len(ordered), QUOTE_MAX_SYMBOLS):
         try:
-            out.update(client.quote(chunk))
+            out.update(client.quote(ordered[i:i + QUOTE_MAX_SYMBOLS], omit_missing=True))
+            asked = min(i + QUOTE_MAX_SYMBOLS, len(ordered))
         except Exception as e:                                # noqa: BLE001
-            logger.info("quote batch failed (%s) — one key at a time", e)
-            for key in chunk:
-                try:
-                    out.update(client.quote([key]))
-                except Exception as one:                      # noqa: BLE001
-                    logger.info("no quote for %s (%s)", key, one)
-    return out
+            error = e
+            logger.error("%s: quote request failed, %d of %d keys not asked: %s",
+                         what, len(ordered) - asked, len(ordered), e)
+            break
+    # Keys that were asked and came back without a price; never-asked keys are
+    # in the error line above, not here, so a rate limit does not read as
+    # illiquid strikes.
+    unpriced = [k for k in ordered[:asked] if _ltp(out.get(k)) is None]
+    if unpriced:
+        logger.warning("%s: %d of %d keys asked have no price or no scrip (e.g. %s)",
+                       what, len(unpriced), asked, ", ".join(unpriced[:5]))
+    return out, error
 
 
 def _ltp(row) -> Optional[float]:
@@ -353,12 +367,16 @@ def _option_pairs(rows: Sequence[dict], name: str, expiry: date):
     return by_strike, lot
 
 
-def _spot_price(client, symbol: str, future_px: Optional[float]) -> float:
-    keys = ["NSE:NIFTY 50"] if symbol == INDEX else [f"NSE:{symbol}-EQ", f"NSE:{symbol}"]
-    for key in keys:
-        px = _ltp(safe_quote(client, [key]).get(key))
-        if px is not None:
-            return px
+def _spot_key(symbol: str) -> str:
+    """Kotak lists cash equities as NSE:<symbol>; it has no -EQ form (probed
+    2026-11-18), so that key only ever cost a failed call."""
+    return "NSE:NIFTY 50" if symbol == INDEX else f"NSE:{symbol}"
+
+
+def _spot_price(quoted: Mapping[str, dict], symbol: str, future_px: Optional[float]) -> float:
+    px = _ltp(quoted.get(_spot_key(symbol)))
+    if px is not None:
+        return px
     if future_px is not None and future_px > 0:
         if symbol not in _SPOT_FALLBACK_LOGGED:
             logger.warning(
@@ -370,13 +388,8 @@ def _spot_price(client, symbol: str, future_px: Optional[float]) -> float:
     return 0.0
 
 
-def _chain_quotes(client, by_strike: Mapping[float, dict], spot: float):
-    """ATM band only. Kotak quotes carry last price and no volume.
-
-    A positive last is the traded test the replay applied to bhavcopy
-    volume. The quote tuple therefore stores 1 when the last printed and
-    0 when it did not. This is not a volume filter.
-    """
+def _chain_band(by_strike: Mapping[float, dict], spot: float) -> List[tuple]:
+    """(strike, CE symbol, PE symbol) for the ATM band, nearest first."""
     band = []
     for strike, pair in by_strike.items():
         if "CE" not in pair or "PE" not in pair:
@@ -386,45 +399,26 @@ def _chain_quotes(client, by_strike: Mapping[float, dict], spot: float):
             continue
         band.append(strike)
     band.sort(key=lambda strike: (abs(strike - spot), strike))
+    return [(strike, by_strike[strike]["CE"]["tradingsymbol"],
+             by_strike[strike]["PE"]["tradingsymbol"])
+            for strike in band[:MAX_QUOTED_STRIKES]]
+
+
+def _chain_quotes(quoted: Mapping[str, dict], band: Sequence[tuple]):
+    """Kotak quotes carry last price and no volume.
+
+    A positive last is the traded test the replay applied to bhavcopy
+    volume. The quote tuple therefore stores 1 when the last printed and
+    0 when it did not. This is not a volume filter.
+    """
     quotes = []
     symbols: Dict[float, Dict[str, str]] = {}
-    for strike in band[:MAX_QUOTED_STRIKES]:
-        pair = by_strike[strike]
-        ce_sym = pair["CE"]["tradingsymbol"]
-        pe_sym = pair["PE"]["tradingsymbol"]
-        quoted = safe_quote(client, [f"NFO:{ce_sym}", f"NFO:{pe_sym}"])
+    for strike, ce_sym, pe_sym in band:
         ce = _ltp(quoted.get(f"NFO:{ce_sym}")) or 0.0
         pe = _ltp(quoted.get(f"NFO:{pe_sym}")) or 0.0
         quotes.append((strike, ce, pe, 1.0 if ce > 0 else 0.0, 1.0 if pe > 0 else 0.0))
         symbols[strike] = {"CE": ce_sym, "PE": pe_sym}
     return quotes, symbols
-
-
-def _build_surface(client, rows, symbol: str, session: date, front: Optional[date],
-                   need_chain: bool) -> NameSurface:
-    fut = _nearest_future(rows, symbol, session)
-    fut_px = 0.0
-    fut_lot = 0
-    fut_sym = ""
-    if fut is not None:
-        fut_sym = str(fut["tradingsymbol"])
-        fut_lot = int(fut["lot_size"])
-        fut_px = _ltp(safe_quote(client, [f"NFO:{fut_sym}"]).get(f"NFO:{fut_sym}")) or 0.0
-    spot = _spot_price(client, symbol, fut_px if fut_px > 0 else None)
-    quotes: tuple = ()
-    opt_symbols: Dict[float, Dict[str, str]] = {}
-    opt_lot = 0
-    if need_chain and front is not None and spot > 0:
-        by_strike, opt_lot = _option_pairs(rows, symbol, front)
-        quotes, opt_symbols = _chain_quotes(client, by_strike, spot)
-    elif need_chain and front is not None:
-        _, opt_lot = _option_pairs(rows, symbol, front)
-    return NameSurface(
-        symbol=symbol, spot=spot, quotes=tuple(quotes),
-        future_price=fut_px if fut_px > 0 else None,
-        future_lot=fut_lot, future_symbol=fut_sym,
-        option_symbols=opt_symbols, option_lot=opt_lot,
-    )
 
 
 def build_session_view(client, session: date, previous: Optional[date],
@@ -451,13 +445,87 @@ def build_session_view(client, session: date, previous: Optional[date],
     for sym in symbols:
         if sym not in seen:
             seen.append(sym)
-    names = {
-        sym: _build_surface(client, rows, sym, session, front, need_chain)
-        for sym in seen
-    }
+
+    # One batched round for every future and spot, then one for the chain on a
+    # roll: about 4 calls for ~50 names, where a call per key was ~150 a minute
+    # and ran into Kotak's rate limit (2026-11-18).
+    futs = {sym: _nearest_future(rows, sym, session) for sym in seen}
+    keys = [f"NFO:{f['tradingsymbol']}" for f in futs.values() if f is not None]
+    keys += [_spot_key(sym) for sym in seen]
+    quoted, error = safe_quote(client, keys, "futures and spots")
+    incomplete = error is not None
+    spot_keys = [_spot_key(sym) for sym in seen]
+    missing_spots = [k for k in spot_keys if _ltp(quoted.get(k)) is None]
+    if error is None and spot_keys and len(missing_spots) * 2 > len(spot_keys):
+        # Most cash spots absent at the close is not illiquidity: a scrip-master
+        # format change or a symbol mapping that broke. Acting would mark and
+        # settle the whole book against futures with nothing said.
+        logger.error("%d of %d spots have no price or no scrip — the NSE scrip "
+                     "master or the symbol mapping looks wrong; not acting",
+                     len(missing_spots), len(spot_keys))
+        incomplete = True
+    names: Dict[str, NameSurface] = {}
+    bands: Dict[str, List[tuple]] = {}
+    for sym in seen:
+        fut = futs[sym]
+        fut_sym = str(fut["tradingsymbol"]) if fut is not None else ""
+        fut_px = (_ltp(quoted.get(f"NFO:{fut_sym}")) or 0.0) if fut is not None else 0.0
+        spot = _spot_price(quoted, sym, fut_px if fut_px > 0 else None)
+        opt_lot = 0
+        if need_chain and front is not None:
+            by_strike, opt_lot = _option_pairs(rows, sym, front)
+            if spot > 0:
+                bands[sym] = _chain_band(by_strike, spot)
+        names[sym] = NameSurface(
+            symbol=sym, spot=spot, quotes=(),
+            future_price=fut_px if fut_px > 0 else None,
+            future_lot=int(fut["lot_size"]) if fut is not None else 0,
+            future_symbol=fut_sym, option_symbols={}, option_lot=opt_lot,
+        )
+    if bands and not incomplete:
+        # Never after a failed first round: those requests would go straight
+        # into the rate limit that failed it.
+        chain_keys = [f"NFO:{s}" for band in bands.values() for _, ce, pe in band for s in (ce, pe)]
+        chain, chain_error = safe_quote(client, chain_keys, "entry chain")
+        if chain_error is not None:
+            # A partial chain could build the entry from a part of the basket,
+            # so none is used. The view is incomplete, so nothing acts this pass
+            # and the roll retries next minute; a whole window of failures
+            # reaches the silent-fail alert.
+            incomplete, chain = True, None
+        for sym, band in (bands.items() if chain is not None else ()):
+            quotes, opt_symbols = _chain_quotes(chain, band)
+            names[sym] = replace(names[sym], quotes=tuple(quotes), option_symbols=opt_symbols)
     return SessionView(
         session=session, previous_front=previous, front_expiry=front, names=names,
+        incomplete=incomplete,
     )
+
+
+def act_on_view(view: SessionView, books, today: date) -> str:
+    """Hand the close to each book, or not at all. An incomplete view (a quote
+    round failed, or most spots are missing) acts on nothing: a hedge or a
+    settlement on futures standing in for spots is committed for the session,
+    and an entry on part of the basket is recorded as that month's trade, so the
+    next minute's complete view could not redo either. That pass is an error and
+    the window retries; a window of failures reaches the silent-fail alert."""
+    if view.incomplete:
+        logger.error("close view incomplete: no book acted; retrying next pass")
+        return "error"
+    outcome = "ok"
+    # One book failing must not stop the other's hedge or settlement.
+    for strategy in books:
+        try:
+            logger.info(
+                "[%s] close %s previous_front=%s front=%s roll=%s open=%s",
+                strategy.name, today, view.previous_front, view.front_expiry,
+                view.is_roll, strategy.book.expiry if strategy.book else None,
+            )
+            strategy.on_close(view)
+        except Exception:                                     # noqa: BLE001
+            logger.exception("[%s] close failed", strategy.name)
+            outcome = "error"
+    return outcome
 
 
 def market_client(config_path: str):
@@ -614,20 +682,7 @@ def main(argv=None) -> int:
             except Exception:                                 # noqa: BLE001
                 logger.exception("close view failed — no book acted")
                 return "error"
-            outcome = "ok"
-            # One book failing must not stop the other's hedge or settlement.
-            for strategy in books:
-                try:
-                    logger.info(
-                        "[%s] close %s previous_front=%s front=%s roll=%s open=%s",
-                        strategy.name, today, view.previous_front, view.front_expiry,
-                        view.is_roll, strategy.book.expiry if strategy.book else None,
-                    )
-                    strategy.on_close(view)
-                except Exception:                             # noqa: BLE001
-                    logger.exception("[%s] close failed", strategy.name)
-                    outcome = "error"
-            return outcome
+            return act_on_view(view, books, today)
 
         def account(outcome: str) -> None:
             nonlocal code
