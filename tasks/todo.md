@@ -1,3 +1,92 @@
+# Camarilla pivots on NIFTY — PLAN (2026-11-18, revised 2026-12-05) — APPROVED by owner 2026-12-05
+
+Owner request: "Can we do a backtest on Camarilla pivot points trading on nifty?"
+
+## Levels (prior session's high H, low L, close C; R = H − L)
+- H3 = C + 1.1·R/4, L3 = C − 1.1·R/4 (reversal band)
+- H4 = C + 1.1·R/2, L4 = C − 1.1·R/2 (breakout band)
+- H5 = (H / L)·C, L5 = C − (H5 − C) (breakout targets; owner, 2026-12-05)
+- H, L, C from the NIFTY index's own 5-minute session (09:15–15:30), not the future.
+
+## Two variants, pre-registered, fixed rules (no parameter search)
+- **A. Reversion at H3/L3:** session opens between L3 and H3. First touch of H3
+  from below sells; first touch of L3 from above buys. Stop: H4 (L4).
+  Target: C. Else flat at 15:20.
+- **B. Breakout at H4/L4:** the first 5-minute bar at any time in the entry
+  window that closes above H4 buys; below L4 sells. Stop: back at H3 (L3).
+  Target: H5 for a long, L5 for a short (owner, 2026-12-05). Else flat at 15:20.
+- Both: at most one trade a session per variant, entry 09:20–14:30, fills on the
+  next bar (open, or the level when the bar trades through it), stops filled at
+  the stop or a worse open (gap), intraday only.
+
+## Execution and costs (reuse PR 19's harness)
+- 1 lot NIFTY front-month future, priced as index + that day's basis, rolled from
+  the bhavcopy archive; lot size by date.
+- Costs: `research.adx_breakout` futures costs with STT by date, plus core
+  slippage; sensitivity at 1.5× and with slippage set to 1 point a side.
+
+## Data and split (frozen before any result)
+- `data_cache/research_nifty_5min` (Kotak index candles) joined to the futures
+  bhavcopy, 2024-07-15 → 2026-08-20; the same short-session rules as PR 19.
+- Train 2024-07-15 → 2025-12-31 (363 sessions), holdout 2026-01-01 → 2026-08-20
+  (156 sessions). Camarilla has not been tested on this holdout before.
+
+## Gates (per variant, pre-registered)
+- **Train:** ≥100 trades, net > 0, daily Sharpe > 0, net > 0 at 1.5× costs, the three
+  chronological windows not all negative. Fail → KILL, holdout not looked at.
+- **Holdout (only if train passes):** ≥40 trades, net > 0, net > 0 at 1.5× costs.
+- Two variants are two tries: a pass needs both gates, and is a paper
+  candidate, not live (rule 3).
+
+## Steps
+- [x] 1. Levels + both rule sets, with tests: levels by hand, gap fills, one trade
+       a session, no look-ahead (today's levels only from yesterday).
+- [x] 2. Run train for both variants; report trades, gross, costs, net, Sharpe,
+       windows, the 1.5× and 1-point-slippage lines.
+- [x] 3. Holdout only for a variant that passed train. (Neither passed: holdout not looked at.)
+- [x] 4. Write up here and in a research PR. No live or paper code.
+
+## Expectation (stated before running)
+- Reversion fades a prior-range band on an index that trended through much of
+  2024–26; breakout is close to the ADX breakout that lost on costs. Futures cost
+  about 17 points a round trip in the core model. A KILL on both is the likely
+  outcome; the test settles it with numbers.
+
+## Result (2026-12-05): KILL on both variants, train only
+
+`python -m research.camarilla_pivots` (pre-registered rules, no parameter
+search). 362 train sessions 2024-07-15 -> 2025-12-31; 2024-11-04 skipped (its
+previous session is the Muhurat evening session, no regular bars); 2025-08-23
+dropped (lone Saturday candle); 2025-01-31 accepted short, as PR 19.
+
+| | A. Reversion H3/L3 | B. Breakout H4/L4 -> H5/L5 |
+|---|---|---|
+| Trades | 185 | 258 |
+| Gross points | -15 | -629 |
+| Costs (points) | 3,264 (17.6/trade) | 4,524 (17.5/trade) |
+| Net points (Rs, 1 lot) | -3,280 (Rs -1.98 lakh) | -5,153 (Rs -2.88 lakh) |
+| Win rate | 49% | 39% |
+| Daily Sharpe | -3.07 | -4.49 |
+| Windows (thirds) | -589 / -1,503 / -1,188 | -1,738 / -2,019 / -1,396 |
+| Net at 1.5x costs | -4,912 | -7,415 |
+| Net, 1-pt slippage a side | -1,820 | -3,123 |
+| Exits stop / target / 15:20 | 82 / 82 / 21 | 94 / 108 / 56 |
+| Verdict | KILL (all gates but trade count) | KILL (all gates but trade count) |
+
+- There is no gross edge in either variant: costs are not the reason. A's
+  stops (mean -61.8) and targets (+61.1) cancel at a 50% hit rate. Even with zero
+  slippage it could not clear brokerage and STT.
+- B: entry is the next bar's open, a median 10 points past H4, so the median
+  distance to H5 (65) is about the same as the median distance back to H3 (66),
+  not the 1.6:1 the levels suggest. Stops average -64, targets +43. 26 entries
+  opened already past H5/L5 and took the target at once for 0 gross (-446 net
+  in costs); without them gross is still -629.
+- The holdout (2026-01-01 -> 2026-08-20) was not looked at, so it is still clean
+  for another signal.
+- No paper or live code. Research module `research/camarilla_pivots.py`, tests
+  `tests/test_camarilla_pivots.py` (26; three rule mutations checked to fail
+  them: today's levels, A's target on the entry bar, an ambiguous bar traded).
+
 # Dispersion paper: hedge marks lost to Kotak rate limits — 2026-11-18
 
 The dispersion paper book skipped its close mark on 11 of 16 sessions ("no future
