@@ -22,6 +22,7 @@ from .routers import (
     arbitrage_paper,
     auth,
     buy_on_gap_paper,
+    camarilla_paper,
     dashboard_session,
     delivery_accum,
     dispersion_paper,
@@ -113,6 +114,7 @@ def create_app() -> FastAPI:
     app.include_router(arbitrage_paper.router, prefix="/api", dependencies=gated)
     app.include_router(buy_on_gap_paper.router, prefix="/api", dependencies=gated)
     app.include_router(dispersion_paper.router, prefix="/api", dependencies=gated)
+    app.include_router(camarilla_paper.router, prefix="/api", dependencies=gated)
     app.include_router(halt_flags.router, prefix="/api", dependencies=gated)
     app.include_router(positions.router, prefix="/api", dependencies=gated)
     app.include_router(portfolio.router, prefix="/api", dependencies=gated)

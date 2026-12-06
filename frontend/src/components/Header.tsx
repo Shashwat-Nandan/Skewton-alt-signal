@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, NavLink } from "react-router-dom";
 import {
-  LogOut, Menu, X, Activity, BarChart3, Briefcase, CandlestickChart, GitBranch,
+  LogOut, Menu, X, Activity, BarChart3, Briefcase, CandlestickChart, Crosshair, GitBranch,
   Layers, LineChart, PackageCheck, Scale, Sigma, Split, TrendingDown, TrendingUp, Wallet,
   type LucideIcon,
   CalendarClock,
@@ -27,6 +27,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/delivery", label: "Delivery Accum", icon: PackageCheck },
   { to: "/arbitrage", label: "Arbitrage", icon: Scale },
   { to: "/buy-on-gap", label: "Buy-on-Gap", icon: TrendingDown },
+  { to: "/camarilla", label: "Camarilla (paper)", icon: Crosshair },
   { to: "/short-call", label: "Short Call", icon: CalendarClock },
   { to: "/dispersion", label: "Dispersion (paper)", icon: Split },
   { to: "/kalman-pairs", label: "Kalman Pairs", icon: Sigma },

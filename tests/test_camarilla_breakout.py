@@ -1,0 +1,202 @@
+"""Camarilla H4/L4 breakout paper book (owner rules 2026-12-06).
+
+Why these matter: the paper book is the forward check of a strategy that
+failed its backtest (PR #34). It is only a check of THAT strategy if the live
+state machine trades exactly the backtest's rules, so the core test drives the
+book bar by bar and requires the same trades as research.camarilla_pivots on
+thousands of random sessions. The rest pin what the dashboard shows the owner
+(entry, stop, target, risk, P&L) and that the book can never be made live.
+"""
+from __future__ import annotations
+
+import random
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from research import camarilla_pivots as cp
+from strategies import camarilla_breakout as cb
+
+LV = cb.camarilla(24200.0, 24000.0, 24100.0)   # H3 24155 H4 24210 L3 24045 L4 23990
+
+
+def _book(**kw) -> cb.BreakoutBook:
+    return cb.BreakoutBook("NIFTY", "2026-12-07", LV, lot=75, **kw)
+
+
+def test_the_book_refuses_live():
+    with pytest.raises(ValueError, match="paper-only"):
+        _book(mode="live")
+
+
+def test_research_uses_the_same_levels():
+    assert cp.camarilla is cb.camarilla and cp.Levels is cb.Levels
+
+
+# --- the life of one trade ----------------------------------------------------
+
+def test_a_close_above_h4_buys_the_future_on_the_next_price():
+    b = _book()
+    b.on_bar_close(1100, 24215.0)
+    assert b.state == cb.PENDING and b.side == "LONG"
+    b.on_price(1100, 24216.0, 24330.0)
+    assert b.state == cb.OPEN and b.entry_fut == 24330.0 and b.entry_index == 24216.0
+    d = b.to_dict()
+    assert d["stop"] == pytest.approx(LV.h3) and d["target"] == pytest.approx(LV.h5)
+    assert d["stop_fut"] == pytest.approx(LV.h3 + 114.0)        # basis at entry
+    assert d["risk_points"] == pytest.approx(24216.0 - LV.h3)
+    assert d["reward_points"] == pytest.approx(LV.h5 - 24216.0)
+    assert d["flat_at"] == 1520
+
+
+def test_stop_and_target_read_the_index_and_fill_on_the_future():
+    b = _book()
+    b.on_bar_close(1000, 23985.0)
+    b.on_price(1000, 23984.0, 24090.0)                          # short
+    b.on_price(1010, 24050.0, 24160.0)                          # back above L3
+    assert b.state == cb.CLOSED and b.exit_reason == "STOP" and b.exit_fut == 24160.0
+    assert b.points() == pytest.approx(24090.0 - 24160.0)
+    costs = cb.fut_cost_inr(24090.0, 75, True) + cb.fut_cost_inr(24160.0, 75, False)
+    assert b.net_inr() == pytest.approx(-70.0 * 75 - costs)
+
+
+def test_target_hit():
+    b = _book()
+    b.on_bar_close(1100, 24215.0)
+    b.on_price(1100, 24216.0, 24300.0)
+    b.on_price(1200, LV.h5 + 1, 24400.0)
+    assert b.exit_reason == "TARGET"
+
+
+def test_one_trade_a_session():
+    b = _book()
+    b.on_bar_close(1100, 24215.0)
+    b.on_price(1100, 24216.0, 24300.0)
+    b.on_price(1105, 24150.0, 24240.0)                          # stopped
+    b.on_bar_close(1200, 24250.0)
+    b.on_price(1200, 24250.0, 24340.0)
+    assert b.state == cb.CLOSED and b.entry_hhmm == 1100
+
+
+@pytest.mark.parametrize("hhmm,state", [(915, cb.WAITING), (920, cb.PENDING),
+                                         (1430, cb.PENDING), (1435, cb.NO_SIGNAL)])
+def test_entry_window(hhmm, state):
+    b = _book()
+    b.on_bar_close(hhmm, 24215.0)
+    assert b.state == state
+
+
+def test_flat_at_15_20():
+    b = _book()
+    b.on_bar_close(1400, 24215.0)
+    b.on_price(1400, 24216.0, 24300.0)
+    b.on_time(1515, 24190.0, 24280.0)
+    assert b.state == cb.OPEN
+    b.on_time(1520, 24190.0, 24280.0)
+    assert b.exit_reason == "TIME" and b.exit_hhmm == 1520
+
+
+def test_a_halted_or_unwatched_signal_is_missed_not_taken_later():
+    b = _book()
+    b.on_bar_close(1000, 24215.0, can_enter=False)
+    assert b.state == cb.MISSED and "halted" in b.note
+    b.on_bar_close(1100, 24220.0)
+    b.on_price(1100, 24220.0, 24300.0)
+    assert b.state == cb.MISSED and b.entry_fut is None
+    late = _book()
+    late.mark_missed(1000, 24215.0, "runner was not running")
+    assert late.state == cb.MISSED and late.note == "runner was not running"
+
+
+def test_restart_round_trip_keeps_an_open_trade():
+    b = _book(fut_symbol="NIFTY26DECFUT")
+    b.on_bar_close(1100, 24215.0)
+    b.on_price(1100, 24216.0, 24330.0)
+    again = cb.BreakoutBook.from_dict(b.to_dict())
+    assert again == b and again.state == cb.OPEN
+
+
+# --- parity with the backtest ---------------------------------------------------
+
+def _hhmm(k: int) -> int:
+    m = 9 * 60 + 20 + 5 * k
+    return (m // 60) * 100 + m % 60
+
+
+def _random_day(rng: random.Random) -> pd.DataFrame:
+    """75 regular bars of a random walk that crosses the bands often."""
+    px, rows = 24100.0 + rng.uniform(-80, 80), []
+    vol = rng.choice([8.0, 15.0, 25.0])
+    for k in range(75):
+        o = px + (rng.gauss(0, vol * 3) if rng.random() < 0.05 else 0.0)   # some gaps
+        c = o + rng.gauss(0, vol)
+        h = max(o, c) + abs(rng.gauss(0, vol / 2))
+        l = min(o, c) - abs(rng.gauss(0, vol / 2))
+        rows.append({"hhmm": _hhmm(k), "open": o, "high": h, "low": l, "close": c})
+        px = c
+    return pd.DataFrame(rows)
+
+
+def _drive(day: pd.DataFrame, lv: cb.Levels) -> cb.BreakoutBook:
+    """Feed the book one price per bar event: the open, the extreme against an
+    open position first (so the stop wins a bar that touches both, as in the
+    backtest), the other extreme, then the close."""
+    b = cb.BreakoutBook("NIFTY", "2025-03-04", lv, lot=75)
+    for r in day.itertuples():
+        start = cp._start_hhmm(r.hhmm)
+        b.on_price(start, r.open, r.open)
+        first, second = (r.high, r.low) if b.side == "SHORT" else (r.low, r.high)
+        for px in (first, second):
+            b.on_price(start, px, px)
+        b.on_price(start, r.close, r.close)
+        b.on_time(r.hhmm, r.close, r.close)
+        b.on_bar_close(r.hhmm, r.close)
+    return b
+
+
+def test_the_book_trades_exactly_the_backtest_rules():
+    rng = random.Random(20261206)
+    trades = 0
+    for _ in range(3000):
+        day = _random_day(rng)
+        trade, _ = cp.session_trade("B", day, LV)
+        book = _drive(day, LV)
+        if trade is None:
+            assert book.entry_fut is None
+            continue
+        trades += 1
+        assert book.side == trade["side"]
+        assert book.entry_hhmm == trade["entry_hhmm"]
+        assert book.entry_fut == pytest.approx(trade["entry_px"])      # next bar's open
+        assert book.exit_reason == trade["exit_reason"]
+        exit_start = book.exit_hhmm if trade["exit_reason"] == "TIME" else cp._start_hhmm(
+            trade["exit_hhmm"])
+        assert book.exit_hhmm == exit_start
+    assert trades > 500          # the walk must actually exercise the rules
+
+
+def test_parity_fails_when_the_stop_moves_to_h4(monkeypatch):
+    """The parity test is only worth something if it fails on a rule change."""
+    monkeypatch.setattr(cb.BreakoutBook, "stop", property(
+        lambda self: None if self.side is None
+        else (self.levels.h4 if self.side == "LONG" else self.levels.l4)))
+    with pytest.raises(AssertionError):
+        test_the_book_trades_exactly_the_backtest_rules()
+
+
+def test_parity_fails_when_the_entry_fills_on_the_signal_bar(monkeypatch):
+    real = cb.BreakoutBook.on_bar_close
+
+    def fill_now(self, hhmm, index_close, *, can_enter=True):
+        real(self, hhmm, index_close, can_enter=can_enter)
+        if self.state == cb.PENDING:
+            self.on_price(hhmm, index_close, index_close)
+
+    monkeypatch.setattr(cb.BreakoutBook, "on_bar_close", fill_now)
+    with pytest.raises(AssertionError):
+        test_the_book_trades_exactly_the_backtest_rules()
+
+
+def test_date_is_iso():
+    assert date.fromisoformat(_book().day)

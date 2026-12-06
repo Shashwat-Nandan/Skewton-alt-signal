@@ -60,6 +60,7 @@ import pandas as pd
 
 from core.costs import estimate_transaction_cost
 from research.adx_breakout import _exit_fill, _window_nets, fut_stt_rate
+from strategies.camarilla_breakout import Levels, camarilla  # noqa: F401  (one home, Rule 7)
 
 # Frozen before any result (plan, 2026-11-18).
 TRAIN = (date(2024, 7, 15), date(2025, 12, 31))
@@ -80,27 +81,6 @@ SESSIONS_NOT_IN_ARCHIVES = {
     date(2025, 2, 1): "Budget-day special session (Saturday); not in the bhavcopy "
                       "archive or the Kotak 5-minute data",
 }
-
-
-@dataclass(frozen=True)
-class Levels:
-    c: float
-    h3: float
-    l3: float
-    h4: float
-    l4: float
-    h5: float
-    l5: float
-
-
-def camarilla(high: float, low: float, close: float) -> Levels:
-    if not (low > 0 and high >= low and low <= close <= high):
-        raise ValueError(f"not a session: H={high} L={low} C={close}")
-    r = high - low
-    h5 = high / low * close
-    return Levels(c=close, h3=close + 1.1 * r / 4, l3=close - 1.1 * r / 4,
-                  h4=close + 1.1 * r / 2, l4=close - 1.1 * r / 2,
-                  h5=h5, l5=close - (h5 - close))
 
 
 def session_hlc(bars: pd.DataFrame) -> pd.DataFrame:

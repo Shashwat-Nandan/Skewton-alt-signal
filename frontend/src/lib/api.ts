@@ -2,6 +2,7 @@ import type {
   ArbitrageResponse,
   AuthStatus,
   BuyOnGapResponse,
+  CamarillaResponse,
   DispersionResponse,
   HaltFlagsResponse,
   EquityPendingEntriesResponse,
@@ -159,6 +160,8 @@ export const api = {
   },
 
   dispersionPaper: () => http<DispersionResponse>("/dispersion-paper"),
+
+  camarillaPaper: () => http<CamarillaResponse>("/camarilla-paper"),
 
   haltFlags: () => http<HaltFlagsResponse>("/halt-flags"),
 

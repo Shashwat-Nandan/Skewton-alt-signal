@@ -1,0 +1,14 @@
+[Unit]
+Description=Fire camarilla-paper.service Mon–Fri at 09:13 IST
+
+[Timer]
+# 09:13 IST: after the 09:11/09:12 pair runners refresh the cached Kotak
+# session (this runner never logs in), before the 09:15 open. The runner
+# self-gates on trading days and refuses after 15:30, so Persistent is safe:
+# a late start replays the missed history and marks earlier signals MISSED.
+OnCalendar=Mon..Fri *-*-* 09:13:00 Asia/Kolkata
+Persistent=true
+Unit=camarilla-paper.service
+
+[Install]
+WantedBy=timers.target

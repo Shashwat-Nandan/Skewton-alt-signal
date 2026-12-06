@@ -1,0 +1,218 @@
+"""Camarilla H4/L4 breakout, one underlying per book. PAPER ONLY.
+
+Owner rules (2026-12-06): a 5-minute close above H4 buys, below L4 sells;
+stop H3 (L3), target H5 (L5); front-month futures, 1 lot. Plan defaults: one
+trade a session, signal bar closing 09:20-14:30, flat at 15:20.
+
+This strategy FAILED its backtest (research PR #34, variant B: net -5,153
+points on 18 months of train). Paper trading it is the owner's forward check;
+safety rule 3 still bars live, so the book refuses any mode but "paper".
+
+The book reads the INDEX for every decision, as the backtest does, and fills
+at the front-month FUTURE's price at that moment:
+
+* ``on_bar_close(hhmm, index_close)`` at each 5-minute boundary. The first
+  close beyond H4/L4 inside the window arms the entry (PENDING).
+* ``on_price(hhmm, index_px, fut_px)`` on every price: a PENDING entry fills
+  here (the next bar's open), then the stop is checked before the target, on
+  the index. A price already through either fills there at once (a gap).
+* ``on_time(hhmm, index_px, fut_px)`` flattens an open trade at 15:20.
+
+``research.camarilla_pivots.session_trade("B", ...)`` is the backtest of the
+same rules; tests/test_camarilla_breakout.py checks the two agree on side,
+entry bar, exit bar and exit reason over random sessions.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, fields
+from typing import Optional
+
+from core.costs import estimate_transaction_cost
+
+ENTRY_FIRST, ENTRY_LAST = 920, 1430     # signal bar CLOSE = fill bar START, HHMM
+FLAT_AT = 1520
+
+# Book states.
+WAITING = "WAITING"        # no close beyond H4/L4 yet
+PENDING = "PENDING"        # signal seen; fills on the next price
+OPEN = "OPEN"
+CLOSED = "CLOSED"
+NO_SIGNAL = "NO_SIGNAL"    # the entry window ended without a signal
+MISSED = "MISSED"          # a signal came while the book could not act on it
+
+
+@dataclass(frozen=True)
+class Levels:
+    c: float
+    h3: float
+    l3: float
+    h4: float
+    l4: float
+    h5: float
+    l5: float
+
+
+def camarilla(high: float, low: float, close: float) -> Levels:
+    """Levels from the previous session's high, low and close (R = H - L)."""
+    if not (low > 0 and high >= low and low <= close <= high):
+        raise ValueError(f"not a session: H={high} L={low} C={close}")
+    r = high - low
+    h5 = high / low * close
+    return Levels(c=close, h3=close + 1.1 * r / 4, l3=close - 1.1 * r / 4,
+                  h4=close + 1.1 * r / 2, l4=close - 1.1 * r / 2,
+                  h5=h5, l5=close - (h5 - close))
+
+
+def fut_cost_inr(price: float, lot: int, sell: bool) -> float:
+    """One side's charges for 1 lot of futures, today's rates and slippage."""
+    return estimate_transaction_cost(price, 1, lot, "SELL" if sell else "BUY", "FUT")
+
+
+@dataclass
+class BreakoutBook:
+    """One underlying, one session, at most one trade."""
+
+    underlying: str
+    day: str                       # ISO date
+    levels: Levels
+    lot: int
+    fut_symbol: str = ""
+    mode: str = "paper"
+    state: str = WAITING
+    side: Optional[str] = None     # LONG / SHORT
+    signal_hhmm: Optional[int] = None
+    signal_close: Optional[float] = None
+    entry_hhmm: Optional[int] = None
+    entry_index: Optional[float] = None
+    entry_fut: Optional[float] = None
+    exit_hhmm: Optional[int] = None
+    exit_index: Optional[float] = None
+    exit_fut: Optional[float] = None
+    exit_reason: Optional[str] = None
+    note: str = ""
+    last_index: Optional[float] = None
+    last_fut: Optional[float] = None
+    last_hhmm: Optional[int] = None
+
+    def __post_init__(self):
+        if self.mode != "paper":
+            raise ValueError("Camarilla breakout is paper-only: it failed its backtest "
+                             "(PR #34) and safety rule 3 bars live trading")
+        if self.lot <= 0:
+            raise ValueError(f"{self.underlying}: lot must be positive, got {self.lot}")
+
+    # -- levels for the trade -------------------------------------------------
+    @property
+    def sign(self) -> int:
+        return {"LONG": 1, "SHORT": -1}.get(self.side or "", 0)
+
+    @property
+    def stop(self) -> Optional[float]:
+        if self.side is None:
+            return None
+        return self.levels.h3 if self.side == "LONG" else self.levels.l3
+
+    @property
+    def target(self) -> Optional[float]:
+        if self.side is None:
+            return None
+        return self.levels.h5 if self.side == "LONG" else self.levels.l5
+
+    # -- events ------------------------------------------------------------------
+    def on_bar_close(self, hhmm: int, index_close: float, *, can_enter: bool = True) -> None:
+        if self.state != WAITING:
+            return
+        if hhmm > ENTRY_LAST:
+            self.state = NO_SIGNAL
+            return
+        if hhmm < ENTRY_FIRST:
+            return
+        side = ("LONG" if index_close > self.levels.h4
+                else "SHORT" if index_close < self.levels.l4 else None)
+        if side is None:
+            return
+        self.side, self.signal_hhmm, self.signal_close = side, hhmm, float(index_close)
+        if can_enter:
+            self.state = PENDING
+        else:
+            self.state, self.note = MISSED, "entries halted when the signal came"
+
+    def mark_missed(self, hhmm: int, index_close: float, why: str) -> None:
+        """A signal at ``hhmm`` that the book was not running to take."""
+        self.on_bar_close(hhmm, index_close, can_enter=False)
+        if self.state == MISSED:
+            self.note = why
+
+    def on_price(self, hhmm: int, index_px: float, fut_px: float) -> None:
+        self.last_hhmm, self.last_index, self.last_fut = hhmm, float(index_px), float(fut_px)
+        if self.state == PENDING:
+            self.state = OPEN
+            self.entry_hhmm, self.entry_index, self.entry_fut = hhmm, float(index_px), float(fut_px)
+        if self.state != OPEN:
+            return
+        if self.sign * (index_px - self.stop) <= 0:
+            self._close(hhmm, index_px, fut_px, "STOP")
+        elif self.sign * (index_px - self.target) >= 0:
+            self._close(hhmm, index_px, fut_px, "TARGET")
+
+    def on_time(self, hhmm: int, index_px: float, fut_px: float) -> None:
+        if hhmm < FLAT_AT:
+            return
+        if self.state == OPEN:
+            self._close(hhmm, index_px, fut_px, "TIME")
+        elif self.state == PENDING:          # no price came between signal and 15:20
+            self.state, self.note = MISSED, "no price to fill before 15:20"
+        elif self.state == WAITING:
+            self.state = NO_SIGNAL
+
+    def _close(self, hhmm: int, index_px: float, fut_px: float, reason: str) -> None:
+        self.state = CLOSED
+        self.exit_hhmm, self.exit_index, self.exit_fut = hhmm, float(index_px), float(fut_px)
+        self.exit_reason = reason
+
+    # -- money -------------------------------------------------------------------
+    def costs_inr(self) -> float:
+        if self.entry_fut is None:
+            return 0.0
+        out = fut_cost_inr(self.entry_fut, self.lot, sell=self.side == "SHORT")
+        exit_px = self.exit_fut if self.exit_fut is not None else self.last_fut
+        if exit_px is not None:
+            out += fut_cost_inr(exit_px, self.lot, sell=self.side == "LONG")
+        return out
+
+    def points(self) -> Optional[float]:
+        """Futures points, realised or marked to the last price."""
+        if self.entry_fut is None:
+            return None
+        px = self.exit_fut if self.exit_fut is not None else self.last_fut
+        return None if px is None else self.sign * (px - self.entry_fut)
+
+    def net_inr(self) -> Optional[float]:
+        """After the round trip's costs (an open trade is charged its exit too)."""
+        pts = self.points()
+        return None if pts is None else pts * self.lot - self.costs_inr()
+
+    # -- persistence -------------------------------------------------------------
+    def to_dict(self) -> dict:
+        out = asdict(self)
+        out["levels"] = asdict(self.levels)
+        basis = (self.entry_fut - self.entry_index) if self.entry_fut is not None else None
+        out.update({
+            "id": f"{self.day}:{self.underlying}",
+            "stop": self.stop, "target": self.target, "flat_at": FLAT_AT,
+            "basis_at_entry": basis,
+            "stop_fut": None if basis is None else self.stop + basis,
+            "target_fut": None if basis is None else self.target + basis,
+            "risk_points": None if self.entry_index is None else abs(self.entry_index - self.stop),
+            "reward_points": (None if self.entry_index is None
+                              else self.sign * (self.target - self.entry_index)),
+            "points": self.points(), "costs_inr": self.costs_inr(), "net_inr": self.net_inr(),
+        })
+        return out
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "BreakoutBook":
+        names = {f.name for f in fields(cls)}
+        kw = {k: v for k, v in d.items() if k in names}
+        kw["levels"] = Levels(**d["levels"])
+        return cls(**kw)
