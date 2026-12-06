@@ -71,6 +71,15 @@ TRAIN_MIN_TRADES, HOLDOUT_MIN_TRADES = 100, 40
 COST_STRESS = 1.5
 ONE_POINT = 1.0                         # the slippage line: points a side
 VARIANTS = ("A", "B")
+FULL_SESSION_BARS = 75
+FIRST_BAR_START, LAST_BAR_CLOSE = 915, 1530
+# Sessions that traded but are in neither archive (the calendar is the
+# bhavcopy's dates, so it cannot see them). The session after one has no
+# levels: its true previous session has no data.
+SESSIONS_NOT_IN_ARCHIVES = {
+    date(2025, 2, 1): "Budget-day special session (Saturday); not in the bhavcopy "
+                      "archive or the Kotak 5-minute data",
+}
 
 
 @dataclass(frozen=True)
@@ -102,22 +111,35 @@ def session_hlc(bars: pd.DataFrame) -> pd.DataFrame:
 
 
 def levels_by_date(bars: pd.DataFrame, calendar: Sequence[date]) -> Tuple[Dict[date, Levels],
-                                                                          List[date]]:
+                                                                          Dict[date, str]]:
     """Each session's levels from the previous calendar session's bars.
 
-    Returns (levels, skipped): a session whose previous calendar session has no
-    bars is skipped, never given older levels. Only earlier sessions are read."""
+    Returns (levels, skipped {session: why}). A session is skipped, never given
+    older or partial levels, when its previous session has no bars, is not a
+    whole session (all 75 regular bars, the last closing 15:30: a lost bar can
+    hold the day's high or low, a lost last bar changes C), or is a known
+    session missing from the archives. Only earlier sessions are read."""
     hlc = session_hlc(bars)
+    counts = bars.groupby("date").size()
+    last_close = bars.groupby("date")["hhmm"].max()
     cal = sorted(set(calendar))
     prev_of = {d: p for p, d in zip(cal, cal[1:])}
     out: Dict[date, Levels] = {}
-    skipped: List[date] = []
+    skipped: Dict[date, str] = {}
     for d in hlc.index:
         p = prev_of.get(d)
         if p is None:
             continue                     # the calendar's first session, or not in it
+        lost = [s for s in SESSIONS_NOT_IN_ARCHIVES if p < s < d]
+        if lost:
+            skipped[d] = f"previous session {lost[0]}: {SESSIONS_NOT_IN_ARCHIVES[lost[0]]}"
+            continue
         if p not in hlc.index:
-            skipped.append(d)
+            skipped[d] = f"previous session {p} has no bars"
+            continue
+        if counts[p] < FULL_SESSION_BARS or last_close[p] != LAST_BAR_CLOSE:
+            skipped[d] = (f"previous session {p} is partial ({counts[p]} bars, last "
+                          f"closing {last_close[p]})")
             continue
         row = hlc.loc[p]
         out[d] = camarilla(float(row["high"]), float(row["low"]), float(row["close"]))
@@ -138,8 +160,8 @@ class Fill:
 
 
 def _entry_a(o, h, l, c, starts, lv: Levels) -> Tuple[Optional[Fill], bool]:
-    """(fill, ambiguous)."""
-    if not (lv.l3 < o[0] < lv.h3):
+    """(fill, ambiguous). The open filter needs the session's own 09:15 bar."""
+    if starts[0] != FIRST_BAR_START or not (lv.l3 < o[0] < lv.h3):
         return None, False
     for i in range(1, len(o)):
         if not ENTRY_FIRST <= starts[i] <= ENTRY_LAST:
@@ -363,7 +385,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="short sessions to accept (default 2025-01-31, as PR 19)")
     ap.add_argument("--holdout", action="store_true",
                     help="also score the holdout for a variant that passed train")
-    ap.add_argument("--out", default="camarilla_pivots.json")
+    ap.add_argument("--out", default="data_cache/camarilla_pivots.json")
     args = ap.parse_args(argv)
     if args.accept_short is None:
         args.accept_short = [date(2025, 1, 31)]
@@ -379,18 +401,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     bars, dropped = five_min_span(load_all(Path(args.five_min_dir)), front, HOLDOUT[1],
                                   args.accept_short)
     levels, skipped = levels_by_date(bars, list(front["date"]))
+    # Costs only: each fill is charged on index + that session's basis (future
+    # close - index close), which is known at 15:30. Gross P&L is index points
+    # and never sees it; the cost difference from intraday basis drift is tiny.
     index_close = session_hlc(bars)["close"]
     fut_close = front.set_index("date")["close"]
     basis = {d: float(fut_close[d] - index_close[d]) for d in index_close.index
              if d in fut_close.index}
     usable = sorted(d for d in levels if d in basis)
-    print(f"sessions with levels: {len(usable)}; skipped (previous session has no bars): "
-          f"{[str(d) for d in skipped]}; dropped: {[str(d) for d in dropped]}", flush=True)
+    print(f"sessions with levels: {len(usable)}; dropped: {[str(d) for d in dropped]}",
+          flush=True)
+    for d, why in sorted(skipped.items()):
+        print(f"skipped {d}: {why}", flush=True)
     train, hold = _in(usable, TRAIN), _in(usable, HOLDOUT)
+    if not train:
+        raise RuntimeError(f"no train sessions in {TRAIN[0]} -> {TRAIN[1]}: check the data span")
     print(f"train {len(train)} sessions {train[0]} -> {train[-1]}; holdout "
-          f"{len(hold)} sessions {hold[0]} -> {hold[-1]}", flush=True)
+          + (f"{len(hold)} sessions {hold[0]} -> {hold[-1]}" if hold else "has no sessions"),
+          flush=True)
     payload: Dict[str, object] = {"train_sessions": len(train), "holdout_sessions": len(hold),
-                                  "skipped_no_prior": skipped, "variants": {}}
+                                  "skipped": skipped, "variants": {}}
     for v in VARIANTS:
         r = evaluate(v, bars, levels, basis, train)
         verdict, why = train_verdict(r["base"], r["stressed"])

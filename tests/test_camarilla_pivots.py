@@ -56,7 +56,7 @@ def test_levels_use_only_the_previous_session():
     prev = _day(D0, {930: (24100, 24200, 24000, 24100)})
     today = _day(D1, {})
     levels, skipped = cp.levels_by_date(pd.concat([prev, today]), [D0, D1])
-    assert skipped == [] and D0 not in levels
+    assert skipped == {} and D0 not in levels
     assert levels[D1] == LV
     wild = _day(D1, {1000: (24100, 30000, 20000, 25000)})
     assert cp.levels_by_date(pd.concat([prev, wild]), [D0, D1])[0][D1] == LV
@@ -69,7 +69,30 @@ def test_a_session_after_one_without_bars_is_skipped_not_given_older_levels():
     before, after = date(2025, 2, 28), date(2025, 3, 4)
     bars = pd.concat([_day(before, {}), _day(after, {})])
     levels, skipped = cp.levels_by_date(bars, [before, muhurat, after])
-    assert skipped == [after] and after not in levels
+    assert list(skipped) == [after] and after not in levels
+
+
+def test_a_partial_previous_session_gives_no_levels():
+    """2025-01-31 lacks its 11:25 bar: that bar could hold the day's high or
+    low, so the next session's levels would be guesses."""
+    short = _day(D0, {}).query("hhmm != 1130")
+    levels, skipped = cp.levels_by_date(pd.concat([short, _day(D1, {})]), [D0, D1])
+    assert D1 not in levels and "partial" in skipped[D1]
+    no_close = _day(D0, {}).query("hhmm != 1530")
+    assert D1 in cp.levels_by_date(pd.concat([no_close, _day(D1, {})]), [D0, D1])[1]
+
+
+def test_the_session_after_a_known_missing_session_is_skipped():
+    """2025-02-01 (Budget-day Saturday) traded but is in neither archive, so
+    2025-02-03's real previous session is unknown."""
+    fri, mon = date(2025, 1, 31), date(2025, 2, 3)
+    levels, skipped = cp.levels_by_date(pd.concat([_day(fri, {}), _day(mon, {})]), [fri, mon])
+    assert mon not in levels and "Budget" in skipped[mon]
+
+
+def test_a_open_filter_needs_the_0915_bar():
+    day = _day(D1, {1000: (24150, 24156, 24148, 24152)}).query("hhmm != 920")
+    assert cp.session_trade("A", day, LV)[0] is None
 
 
 def test_close_is_the_last_regular_bar():

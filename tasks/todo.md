@@ -55,22 +55,26 @@ Owner request: "Can we do a backtest on Camarilla pivot points trading on nifty?
 ## Result (2026-12-05): KILL on both variants, train only
 
 `python -m research.camarilla_pivots` (pre-registered rules, no parameter
-search). 362 train sessions 2024-07-15 -> 2025-12-31; 2024-11-04 skipped (its
-previous session is the Muhurat evening session, no regular bars); 2025-08-23
-dropped (lone Saturday candle); 2025-01-31 accepted short, as PR 19.
+search). 361 train sessions 2024-07-15 -> 2025-12-31; 2024-11-04 skipped (its
+previous session is the Muhurat evening session, no regular bars); 2025-02-03
+skipped (its previous session, the 2025-02-01 Budget-day Saturday, is in
+neither archive); 2025-08-23 dropped (lone Saturday candle). A previous session
+must be whole (75 bars, last closing 15:30) to give levels (review, 2026-12-06;
+the first run used 2025-01-31's 74 bars for 2025-02-03 — one B trade, verdict
+unchanged).
 
 | | A. Reversion H3/L3 | B. Breakout H4/L4 -> H5/L5 |
 |---|---|---|
-| Trades | 185 | 258 |
+| Trades | 185 | 257 |
 | Gross points | -15 | -629 |
-| Costs (points) | 3,264 (17.6/trade) | 4,524 (17.5/trade) |
-| Net points (Rs, 1 lot) | -3,280 (Rs -1.98 lakh) | -5,153 (Rs -2.88 lakh) |
+| Costs (points) | 3,264 (17.6/trade) | 4,507 (17.5/trade) |
+| Net points (Rs, 1 lot) | -3,280 (Rs -1.98 lakh) | -5,136 (Rs -2.87 lakh) |
 | Win rate | 49% | 39% |
-| Daily Sharpe | -3.07 | -4.49 |
-| Windows (thirds) | -589 / -1,503 / -1,188 | -1,738 / -2,019 / -1,396 |
-| Net at 1.5x costs | -4,912 | -7,415 |
-| Net, 1-pt slippage a side | -1,820 | -3,123 |
-| Exits stop / target / 15:20 | 82 / 82 / 21 | 94 / 108 / 56 |
+| Daily Sharpe | -3.08 | -4.48 |
+| Windows (thirds) | -589 / -1,503 / -1,188 | -1,738 / -2,002 / -1,396 |
+| Net at 1.5x costs | -4,912 | -7,390 |
+| Net, 1-pt slippage a side | -1,820 | -3,114 |
+| Exits stop / target / 15:20 | 82 / 82 / 21 | 94 / 107 / 56 |
 | Verdict | KILL (all gates but trade count) | KILL (all gates but trade count) |
 
 - There is no gross edge in either variant: costs are not the reason. A's
@@ -78,13 +82,13 @@ dropped (lone Saturday candle); 2025-01-31 accepted short, as PR 19.
   slippage it could not clear brokerage and STT.
 - B: entry is the next bar's open, a median 10 points past H4, so the median
   distance to H5 (65) is about the same as the median distance back to H3 (66),
-  not the 1.6:1 the levels suggest. Stops average -64, targets +43. 26 entries
-  opened already past H5/L5 and took the target at once for 0 gross (-446 net
+  not the 1.6:1 the levels suggest. Stops average -64, targets +44. 25 entries
+  opened already past H5/L5 and took the target at once for 0 gross (-429 net
   in costs); without them gross is still -629.
 - The holdout (2026-01-01 -> 2026-08-20) was not looked at, so it is still clean
   for another signal.
 - No paper or live code. Research module `research/camarilla_pivots.py`, tests
-  `tests/test_camarilla_pivots.py` (26; three rule mutations checked to fail
+  `tests/test_camarilla_pivots.py` (29; three rule mutations checked to fail
   them: today's levels, A's target on the entry bar, an ambiguous bar traded).
 
 # Dispersion paper: hedge marks lost to Kotak rate limits — 2026-11-18
