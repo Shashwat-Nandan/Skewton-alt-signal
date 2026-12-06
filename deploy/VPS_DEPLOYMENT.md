@@ -36,6 +36,8 @@ Both are driven by `systemd` timers. Cron is **not** used — the units in `depl
 | `kalman-pairs-paper.service`  | Type=simple, ~6 hours         | Runs `runners/run_paper_kalman_pairs.py` — Kalman time-varying-γ pairs, paper-only, A/B vs static (§3.4) |
 | `dispersion-paper.timer`      | Mon–Fri 14:55 IST + jitter    | Fires `dispersion-paper.service` (no login — consumer-key quotes only)               |
 | `dispersion-paper.service`    | Type=simple, ~25 min          | Runs `runners/run_paper_dispersion.py` — two Nifty dispersion paper books, acts 15:00–15:20 IST only |
+| `camarilla-paper.timer`       | Mon–Fri 09:13 IST             | Fires `camarilla-paper.service` (no login — cached session, consumer-key quotes)     |
+| `camarilla-paper.service`     | Type=simple, ~6 hours         | Runs `runners/run_paper_camarilla.py` — Camarilla H4/L4 breakout on NIFTY/BANKNIFTY futures, paper only (§3.6) |
 | `pair-verify.timer`           | Mon–Fri 16:00 IST + jitter    | Fires `pair-verify.service`                                                          |
 | `pair-verify.service`         | Oneshot, ~5 min               | Runs `scripts/verify_pair_paper.py` — diffs today's pair paper P&L against a trailing-60d backtest |
 | `screen-pairs.timer`          | Mon–Fri 19:00 IST + jitter    | Fires `screen-pairs.service` (refreshes `data_cache/pair_candidates.csv`)            |
@@ -465,6 +467,44 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_dispersion --dry-run --for
 
 ```bash
 journalctl -u dispersion-paper.service -f
+```
+
+### 3.6 Camarilla H4/L4 breakout paper runner
+
+Owner rules (2026-12-06): a 5-minute index close above H4 buys 1 lot of the front-month future, below L4 sells; stop H3/L3, target H5/L5, flat 15:20, one trade a day per underlying. **Paper only** — the strategy failed its backtest (research PR #34), `BreakoutBook` raises for any mode but paper, and the runner accepts only `--mode paper`. It quotes with the cached Kotak session and **never logs in**.
+
+The timer fires **Mon–Fri 09:13 IST** (after the 09:11/09:12 runners refresh the cached session). The runner reads the previous session's 5-minute history for the levels, polls one batched quote (index + future of each underlying) every 15 s and just after each 5-minute boundary, and exits once every book is finished (by 15:20, or at the 14:35 boundary when no signal came).
+
+```bash
+sudo cp deploy/camarilla-paper.service /etc/systemd/system/
+sudo cp deploy/camarilla-paper.timer   /etc/systemd/system/
+# …then apply the host path/User substitution to the installed .service (§3.3)…
+sudo systemctl daemon-reload
+sudo systemctl enable --now camarilla-paper.timer
+systemctl list-timers camarilla-paper.timer   # next fire: next weekday 09:13 IST
+```
+
+**Smoke-test first (no orders, no login; writes only `data_cache/camarilla_paper_state.dryrun.json`, never the live state file):**
+
+```bash
+TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --force
+```
+
+**Files:** `data_cache/camarilla_paper_state.json` (today, rewritten every poll) and `data_cache/camarilla_paper_ledger.jsonl` (one line per underlying per day; readers keep the last line per id).
+
+**Gaps and restarts:** every book remembers the last 5-minute close it judged. Closes it did not see live — a restart (`Restart=on-failure`), failed polls, `HALT_ALL`, or a poll more than 60 s after the boundary — are judged from freshly fetched 5-minute history: a signal there is recorded **MISSED** and never entered late; an open trade's stop/target/15:20 exit is checked on those bars and marked "reconstructed". Closes the history does not have either make a waiting book MISSED (its first close is unknown). A restored book is never dropped, even if a lookup fails on restart. Started after 15:30 (or still holding at 15:30), the runner settles the day from history before exiting.
+
+**Silent failure:** 20 failed polls in a row (~5 min) touch `data_cache/camarilla_paper_silent_fail.flag` and exit 1, so `notify-failure@` pages and systemd restarts it. The dashboard shows a red banner while the file exists; `rm` it once quotes are healthy.
+
+**Halts:** `HALT_ALL` freezes the book; `HALT_NEW_ENTRIES` or `HALT_NEW_ENTRIES_camarilla` records new signals as MISSED.
+
+**Dashboard:** restart `dashboard-backend.service` for `/api/camarilla-paper`, and rebuild/redeploy `frontend/dist` for the "Camarilla (paper)" tab (§10).
+
+**Adding stocks later:** `--underlyings NIFTY,BANKNIFTY,RELIANCE,...` (NSE symbols). Each adds 2 quote keys; Kotak takes 40 a request, so 50 stocks is 3 requests a poll — raise `--poll-seconds` to keep the shared quote quota low.
+
+```bash
+journalctl -u camarilla-paper.service -f
+tail -f logs/paper-camarilla-$(date +%F).log
 ```
 
 ---

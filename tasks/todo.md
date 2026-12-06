@@ -1,3 +1,106 @@
+# Camarilla H4/L4 breakout — PAPER plan (2026-12-06) — APPROVED by owner 2026-12-06
+
+Owner request (2026-12-06): paper-trade the H4 breakout on NIFTY and BANKNIFTY,
+extendable later to the NIFTY 50 stocks, with a dashboard page showing every
+signal's entry, planned exit and stop.
+
+## Context the owner has seen
+- Research PR #34: variant B KILLed on train (258 trades, gross -629, net -5,153
+  points, 2 of 18 months net positive). Owner's separate one-month backtest was
+  strongly profitable. Out-of-sample check with PR #34 rules: Sep 2026 -461 net,
+  Oct 2026 (10 sessions on disk) +259 net.
+- Paper is not live. Safety rule 3 is unchanged: this strategy has NOT passed
+  backtest, so a good paper run cannot by itself make it eligible for live.
+  The paper verdict gate below is set now, before any paper result.
+
+## Rules — owner, 2026-12-06: "Close above H4, stop H3, target H5, futures"
+These are exactly PR #34's variant B. Not specified, kept at the plan's
+defaults: 5-minute bars, flat at 15:20, costs charged.
+- Levels from the previous session (H, L, C of the index): H3/L3, H4/L4, H5/L5.
+- Entry: first 5-minute close beyond H4 (long) / L4 (short), 09:20-14:30,
+  filled at the next bar's open. Stop H3 (L3), target H5 (L5), flat 15:20.
+  One trade a session per underlying.
+- Signals and stops/targets read the INDEX (as the backtest); fills are the
+  front-month FUTURE's LTP at that moment (1 lot), costs from core.costs at
+  today's rates. Signal = the index LTP at a 5-minute boundary (the bar's
+  close); fill = the futures LTP on that same poll (the next bar's open).
+- A runner that starts late with no state for today replays today's 5-minute
+  closes first: a signal it missed is MISSED (shown), never entered late.
+- One home for the levels (Rule 7): `strategies/camarilla_breakout.py`;
+  `research/camarilla_pivots.py` imports them. The live state machine is
+  checked against the backtest's session_trade("B") on random sessions
+  (same side, entry bar, exit bar, reason). Branch stacked on PR #34.
+
+## Build
+- [x] 1. `strategies/camarilla_breakout.py`: levels, signal state machine per
+       underlying (WAITING -> SIGNAL -> OPEN -> CLOSED), paper-only (raises on
+       mode=live, like BuyOnGapStrategy). Universe is a list of underlyings so
+       stocks can be added later with --underlyings, no code change.
+- [x] 2. `runners/run_paper_camarilla.py`: runner_common gates (holiday,
+       market hours, HALT_*), cached Kotak session only (no login), one batched
+       quote request per poll (default 15 s) for index + futures of all
+       underlyings (4 keys now; 50 stocks = 100 keys = 3 requests, then
+       raise the poll interval). The throttle is per process: the guard
+       for the live pair runner's quota is this low rate. Prior-session
+       H/L/C from Kotak 5-minute history at start-up (one call per
+       underlying; the 15:25 bar must be present). Writes
+       `data_cache/camarilla_paper_state.json` (today's live view) and
+       appends each finished book to `data_cache/camarilla_paper_ledger.jsonl`.
+- [x] 3. `backend/routers/camarilla_paper.py`: read-only; today's levels and
+       signals, open positions with live P&L, closed trades, running stats.
+- [x] 4. `frontend/src/pages/CamarillaPage.tsx`: per underlying a level ladder
+       (L5..H5 with LTP), a signal table — time, side, entry, stop, target,
+       planned exit 15:20, risk and reward in points and Rs, status, exit and
+       reason — plus a history table and cumulative paper P&L vs the gate.
+- [x] 5. `deploy/camarilla-paper.{service,timer}` at 09:13 IST (after the 09:11/09:12 session refresh) (installing it on
+       the host is the owner's step; no daemon-reload by the agent).
+- [x] 6. Tests: levels by hand, state machine (one trade a session, window,
+       stop wins a tie, 15:20 flat), runner refuses live mode, router shape;
+       backtest and paper produce the same trades on a recorded day.
+
+## Paper verdict gate (fixed now)
+- At least 40 trades per underlying (about 3 months) before any review.
+- Net > 0 after costs and at 1.5x costs, on each underlying separately.
+- Even then live needs a backtest that passes (rule 3) and CODEOWNERS review.
+
+## Review (2026-12-06)
+- Built: `strategies/camarilla_breakout.py` (book + levels; research imports the
+  levels), `runners/run_paper_camarilla.py`, `backend/routers/camarilla_paper.py`,
+  `frontend/src/pages/CamarillaPage.tsx` (+ route, nav, types, api),
+  `deploy/camarilla-paper.{service,timer}`, VPS_DEPLOYMENT.md §3.6.
+- Parity: the book, driven bar by bar, matches `research.camarilla_pivots`
+  variant B on 3,000 random sessions (side, entry bar and price, exit bar,
+  reason); moving the stop to H4 or filling on the signal bar fails it.
+- Dry run on the host (cached Kotak session, no login, no orders, 2026-12-06):
+  NIFTY26DECFUT lot 65, BANKNIFTY26DECFUT lot 30, levels from 2026-12-04.
+  Kotak's 2026-12-04 history lacks 1 NIFTY and 2 BANKNIFTY late bars (the
+  known 15:15/15:20 holes); H/L come from the bars present, the 15:25 close is
+  required. Logged as a warning each day it happens.
+- Page: built (tsc + vite) and viewed in headless Chromium at 1400 px and
+  390 px with sample files written by the runner's own functions; fixed an
+  empty chart, clipped ladder labels, wrapped minus signs and a phone overflow.
+- Not verified: a live session (the first one is the first trading day after
+  the owner installs the timer and restarts the backend).
+- Code review (2026-12-06), fixed: a restored book is never dropped when a
+  lookup fails; closes not seen live (restart, failed polls, HALT_ALL, a poll
+  > 60 s late) are judged from freshly fetched history, unknown ones make a
+  waiting book MISSED; a start after 15:30 settles the day from history;
+  --dry-run writes its own file; the page labels an old session "Last
+  session"; a state file without a date is an error, not a 500. Each fix has a
+  test, and each test fails with its fix removed. Kotak same-day history call
+  checked on the host (2026-12-04: 74 bars, the 15:25 close missing — a
+  flatten after a missing 15:20 bar is noted on the trade).
+- NSE session change from 2026-12-07 (owner asked to account for it;
+  source: press reports of NSE's 2026-12-03 circulars): cash/index unchanged
+  09:15-15:30; stock and non-expiring index F&O to 15:45, expiring index F&O
+  stop 15:30 on expiry day; closing auction 15:30-15:40; final settlement
+  VWAP 15:00-15:30. No change here: the rules read the index (ends 15:30), and
+  the 15:20 flat is inside both futures closes.
+- Differences from the backtest, by design: the paper fill is the future's LTP
+  (the backtest used the index open), and stops/targets fill at the polled
+  price, not exactly at the level.
+
+
 # Camarilla pivots on NIFTY — PLAN (2026-11-18, revised 2026-12-05) — APPROVED by owner 2026-12-05
 
 Owner request: "Can we do a backtest on Camarilla pivot points trading on nifty?"

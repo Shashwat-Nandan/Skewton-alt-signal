@@ -1,0 +1,564 @@
+"""Camarilla H4/L4 breakout PAPER runner (NIFTY, BANKNIFTY; stocks by flag).
+
+PAPER ONLY. The strategy failed its backtest (research PR #34); this is the
+owner's forward check (2026-12-06). No order call exists here, and the book
+(strategies.camarilla_breakout.BreakoutBook) refuses any mode but paper.
+
+Session:
+  1. Gates: IST clock, disk, trading day + fresh holiday calendar, own lock.
+  2. Cached Kotak session only (get_market_client(cached_only=True)): never a
+     login, which could replace the token the live pair runner holds.
+  3. Per underlying: the index row and the front-month future from the scrip
+     master; the previous session's H/L/C from Kotak 5-minute history (one call
+     each). No 15:25 bar for the previous session = no levels = that
+     underlying sits out today, loudly.
+  4. Restore today's books after a restart. A restored book is never dropped,
+     even when a lookup fails: it carries its own levels.
+  5. Poll one batched quote (index + future of every underlying) every
+     --poll-seconds and just after each 5-minute boundary. The index LTP at a
+     boundary is that bar's close; an entry fills at the future's LTP on the
+     same poll. Flat at 15:20.
+  6. Every book remembers the last bar close it judged. Bar closes it did not
+     see live (a restart, failed polls, HALT_ALL, a poll more than
+     LIVE_TOLERANCE_S after the boundary) are judged from freshly fetched
+     5-minute history: a signal there is MISSED, never entered late; an open
+     trade's stop/target/15:20 exit is checked on those bars. Bars the
+     history does not have either: a waiting book is MISSED (its first close
+     is unknown), an open book's gap is noted.
+  7. Started after 15:30, or still holding at 15:30: the day is settled from
+     history before exiting.
+
+Writes data_cache/camarilla_paper_state.json (today's live view, every poll)
+and appends each finished book to data_cache/camarilla_paper_ledger.jsonl
+(one line per underlying per day; readers keep the last line per id).
+
+    python -m runners.run_paper_camarilla [--underlyings NIFTY,BANKNIFTY]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
+from dotenv import load_dotenv
+
+from core.runner_common import (
+    HALT_ALL_PATH,
+    HALT_NEW_ENTRIES_PATH,
+    HARD_STOP,
+    HOLIDAYS_PATH,
+    MARKET_OPEN,
+    HeartbeatTracker,
+    acquire_lock,
+    assert_disk_space_ok,
+    assert_timezone_ist,
+    durable_write_text,
+    install_signal_handlers,
+    is_trading_day,
+    load_holidays,
+    require_trading_day,
+    scoped_halt_new_entries_path,
+    sleep_until,
+)
+from strategies.camarilla_breakout import (
+    CLOSED,
+    ENTRY_FIRST,
+    ENTRY_LAST,
+    FLAT_AT,
+    MISSED,
+    NO_SIGNAL,
+    OPEN,
+    PENDING,
+    WAITING,
+    BreakoutBook,
+    camarilla,
+)
+
+HERE = Path(__file__).resolve().parent.parent
+CONFIG_PATH = str(HERE / "config.ini")
+LOG_DIR = HERE / "logs"
+DATA_CACHE = HERE / "data_cache"
+STATE_PATH = DATA_CACHE / "camarilla_paper_state.json"
+LEDGER_PATH = DATA_CACHE / "camarilla_paper_ledger.jsonl"
+LOCK_PATH = DATA_CACHE / ".camarilla_paper.lock"
+SILENT_FAIL_FLAG = DATA_CACHE / "camarilla_paper_silent_fail.flag"
+HALT_NEW_SCOPED = scoped_halt_new_entries_path("camarilla")
+
+# Index quote / scrip-master names; a stock trades under its own symbol.
+INDEX_SPOT = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK"}
+DEFAULT_UNDERLYINGS = "NIFTY,BANKNIFTY"
+QUOTE_BATCH = 40                 # Kotak rejects 50 keys in one call
+SILENT_FAIL_POLLS = 20           # ~5 minutes of failed polls at 15 s
+REGULAR_FIRST, REGULAR_LAST = 915, 1525   # bar STARTS of the regular session
+TERMINAL = {CLOSED, NO_SIGNAL, MISSED}
+PRE_OPEN = 910                   # the boundary before the first bar close (09:20)
+LAST_CLOSE = 1530
+LIVE_TOLERANCE_S = 60            # a boundary polled later than this is judged from history
+DRYRUN_PATH = DATA_CACHE / "camarilla_paper_state.dryrun.json"
+
+
+def setup_logging(today: date) -> logging.Logger:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-8s [%(name)s] %(message)s",
+        handlers=[logging.StreamHandler(sys.stdout),
+                  logging.FileHandler(LOG_DIR / f"paper-camarilla-{today.isoformat()}.log")],
+        force=True,
+    )
+    return logging.getLogger("run_paper_camarilla")
+
+
+# ----------------------------------------------------------------- clock helpers
+
+def hhmm_of(t: datetime) -> int:
+    return t.hour * 100 + t.minute
+
+
+def boundary_at_or_before(t: datetime) -> int:
+    """The latest 5-minute boundary (HHMM) at or before ``t``."""
+    return t.hour * 100 + (t.minute // 5) * 5
+
+
+def add_minutes(hhmm: int, minutes: int) -> int:
+    m = (hhmm // 100) * 60 + hhmm % 100 + minutes
+    return (m // 60) * 100 + m % 60
+
+
+def previous_session(today: date, holidays) -> date:
+    d = today - timedelta(days=1)
+    while not is_trading_day(d, holidays)[0]:
+        d -= timedelta(days=1)
+    return d
+
+
+# ----------------------------------------------------------------- instruments
+
+def resolve_contracts(nse: List[dict], nfo: List[dict], underlyings: List[str],
+                      today: date) -> Tuple[Dict[str, dict], Dict[str, str]]:
+    """({underlying: contract}, {underlying: problem}). A problem is one
+    underlying sitting out, never a guess."""
+    out, problems = {}, {}
+    for u in underlyings:
+        spot = INDEX_SPOT.get(u, u)
+        rows = [r for r in nse if str(r.get("tradingsymbol", "")).strip().upper() == spot]
+        futs = sorted((r for r in nfo if r.get("name") == u and r.get("instrument_type") == "FUT"
+                       and r.get("expiry") is not None and r["expiry"] >= today),
+                      key=lambda r: r["expiry"])
+        if len(rows) != 1:
+            problems[u] = f"{len(rows)} NSE rows named {spot!r}, need exactly one"
+        elif not futs:
+            problems[u] = "no unexpired future in the NFO master"
+        elif int(futs[0].get("lot_size") or 0) <= 0:
+            problems[u] = f"front future {futs[0].get('tradingsymbol')} has no lot size"
+        else:
+            f = futs[0]
+            out[u] = {"spot_key": f"NSE:{spot}", "spot_token": int(rows[0]["instrument_token"]),
+                      "fut_key": f"NFO:{f['tradingsymbol']}", "fut_symbol": f["tradingsymbol"],
+                      "lot": int(f["lot_size"]), "expiry": str(f["expiry"])}
+    return out, problems
+
+
+def regular_bars(candles: pd.DataFrame) -> pd.DataFrame:
+    """Kotak candles (ts = bar start, IST) -> date, start, hhmm (close), OHLC;
+    regular session only."""
+    if candles.empty:
+        return pd.DataFrame(columns=["date", "start", "hhmm", "open", "high", "low", "close"])
+    ts = pd.to_datetime(candles["ts"])
+    start = ts.dt.hour * 100 + ts.dt.minute
+    keep = ((start >= REGULAR_FIRST) & (start <= REGULAR_LAST)).to_numpy()
+    out = candles.loc[keep, ["open", "high", "low", "close"]].astype(float).copy()
+    out["date"] = ts[keep].dt.date.to_numpy()
+    out["start"] = start[keep].to_numpy()
+    out["hhmm"] = [add_minutes(int(s), 5) for s in out["start"]]
+    return out.sort_values(["date", "start"]).reset_index(drop=True)
+
+
+def session_levels(bars: pd.DataFrame, prev: date):
+    """(Levels, n_bars) from the previous session, as the backtest builds them:
+    high and low of the regular bars, close of the 15:25 bar."""
+    day = bars[bars["date"] == prev]
+    if day.empty:
+        raise RuntimeError(f"no 5-minute bars for the previous session {prev}")
+    last = day[day["start"] == REGULAR_LAST]
+    if last.empty:
+        raise RuntimeError(f"previous session {prev} has no 15:25 bar, so no close")
+    lv = camarilla(float(day["high"].max()), float(day["low"].min()),
+                   float(last["close"].iloc[0]))
+    return lv, len(day)
+
+
+# ----------------------------------------------------------------- the book's day
+
+def replay(book: BreakoutBook, today_bars: pd.DataFrame, after: int, upto: int) -> None:
+    """Bars closing after ``after`` and at or before ``upto`` that the runner
+    did not watch. A signal among them is MISSED. An open trade is checked on
+    each bar (stop before target); its future fill is the index level plus the
+    basis at entry, and the note says the exit was reconstructed."""
+    for r in today_bars[(today_bars["hhmm"] > after) & (today_bars["hhmm"] <= upto)].itertuples():
+        if book.state == WAITING:
+            book.mark_missed(r.hhmm, r.close, "the runner was not running at the signal")
+        elif book.state == OPEN:
+            basis = book.entry_fut - book.entry_index
+            adverse, favourable = (r.low, r.high) if book.side == "LONG" else (r.high, r.low)
+            for px in (r.open, adverse, favourable, r.close):
+                book.on_price(r.start, px, px + basis)
+                if book.state != OPEN:
+                    book.note = "exit reconstructed from 5-minute history after a restart"
+                    break
+            if book.state == OPEN:
+                book.on_time(r.hhmm, r.close, r.close + basis)
+                if book.state != OPEN:
+                    book.note = "exit reconstructed from 5-minute history after a restart"
+                    if r.hhmm > FLAT_AT:
+                        book.note += (f"; the {FLAT_AT:04d} bar is missing from the history, "
+                                      f"so it was flattened at the {r.hhmm:04d} close")
+
+
+def bar_closes(after: int, upto: int) -> List[int]:
+    """Regular bar closes (09:20..15:30) in (after, upto]."""
+    out, t = [], add_minutes(after, 5)
+    while t <= upto:
+        if 920 <= t <= LAST_CLOSE:
+            out.append(t)
+        t = add_minutes(t, 5)
+    return out
+
+
+def catch_up(book: BreakoutBook, bars: Optional[pd.DataFrame], after: int, upto: int,
+             log: logging.Logger) -> None:
+    """Judge the bar closes in (after, upto] that were not seen live, from
+    ``bars`` (today's regular bars from history; None when the call failed)."""
+    if bars is not None:
+        replay(book, bars, after, upto)
+        present = set(bars["hhmm"])
+    else:
+        present = set()
+    missing = [t for t in bar_closes(after, upto) if t not in present]
+    if not missing:
+        return
+    span = f"{missing[0]:04d}-{missing[-1]:04d}" if len(missing) > 1 else f"{missing[0]:04d}"
+    if book.state == WAITING and any(ENTRY_FIRST <= t <= ENTRY_LAST for t in missing):
+        book.state = MISSED
+        book.note = (f"bar close(s) {span} were not seen and are not in the history, "
+                     "so the first close beyond H4/L4 is unknown")
+        log.error("%s: %s", book.underlying, book.note)
+    elif book.state == OPEN:
+        book.note = f"bar close(s) {span} not seen and not in the history: stop/target unchecked there"
+        log.error("%s: %s", book.underlying, book.note)
+
+
+def step(book: BreakoutBook, now: int, boundary: Optional[int], index_px: float,
+         fut_px: float, can_enter: bool) -> None:
+    """One poll: exits on this price, then (at a new boundary) the bar's close
+    and any entry it arms, filled on this same price."""
+    book.on_price(now, index_px, fut_px)
+    if boundary is not None:
+        book.on_time(boundary, index_px, fut_px)
+        book.on_bar_close(boundary, index_px, can_enter=can_enter)
+        book.on_price(now, index_px, fut_px)
+    book.on_time(now, index_px, fut_px)
+
+
+def advance(book: BreakoutBook, seen: int, now: datetime, index_px: float, fut_px: float,
+            can_enter: bool, fetch_bars, log: logging.Logger) -> int:
+    """One poll for one book; returns the last bar close now judged.
+
+    The boundary just passed is judged live only when this poll is within
+    LIVE_TOLERANCE_S of it (the LTP is then that bar's close). Every earlier
+    unjudged close, and a boundary polled too late, is judged from history
+    (``fetch_bars()``, fetched now so it has the latest bars)."""
+    b_now = boundary_at_or_before(now)
+    b_time = now.replace(hour=b_now // 100, minute=b_now % 100, second=0, microsecond=0)
+    live = (now - b_time).total_seconds() <= LIVE_TOLERANCE_S
+    new = None
+    if b_now > seen:
+        upto = add_minutes(b_now, -5) if live else b_now
+        if upto > seen:
+            log.warning("%s: bar closes after %04d up to %04d were not seen live; judging "
+                        "them from history", book.underlying, seen, upto)
+            catch_up(book, fetch_bars(), seen, upto, log)
+        new = b_now if live else None
+        seen = b_now
+    step(book, hhmm_of(now), new, index_px, fut_px, can_enter=can_enter)
+    return seen
+
+
+def poll(client, contracts: Dict[str, dict]) -> Dict[str, Tuple[float, float]]:
+    """{underlying: (index LTP, future LTP)}. Any failure raises: a partial
+    poll would act on some books with stale prices."""
+    keys = [k for c in contracts.values() for k in (c["spot_key"], c["fut_key"])]
+    quoted: Dict[str, dict] = {}
+    for i in range(0, len(keys), QUOTE_BATCH):
+        quoted.update(client.quote(keys[i:i + QUOTE_BATCH]) or {})
+    out = {}
+    for u, c in contracts.items():
+        idx = (quoted.get(c["spot_key"]) or {}).get("last_price")
+        fut = (quoted.get(c["fut_key"]) or {}).get("last_price")
+        if not idx or not fut:
+            raise RuntimeError(f"{u}: no LTP for {c['spot_key'] if not idx else c['fut_key']}")
+        out[u] = (float(idx), float(fut))
+    return out
+
+
+# ----------------------------------------------------------------- files
+
+def write_state(today: date, books: Dict[str, BreakoutBook], contracts: Dict[str, dict],
+                problems: Dict[str, str], seen: Dict[str, int], status: str,
+                poll_seconds: float, halt: dict, path: Optional[Path] = None) -> None:
+    rows = []
+    for u, b in books.items():
+        c = contracts.get(u, {})
+        rows.append({**b.to_dict(), "spot_key": c.get("spot_key"), "fut_key": c.get("fut_key"),
+                     "expiry": c.get("expiry"), "seen": seen.get(u)})
+    payload = {"date": today.isoformat(), "updated_at": datetime.now().isoformat(timespec="seconds"),
+               "status": status, "poll_seconds": poll_seconds, "seen": seen,
+               "halt": halt, "books": rows,
+               "problems": [{"underlying": u, "error": e} for u, e in sorted(problems.items())]}
+    target = path or STATE_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    durable_write_text(target, json.dumps(payload, indent=2, default=str))
+
+
+def load_today_state(today: date, log: logging.Logger) -> Tuple[Dict[str, BreakoutBook],
+                                                                Dict[str, int]]:
+    """Today's books and, per book, the last bar close it judged."""
+    if not STATE_PATH.exists():
+        return {}, {}
+    try:
+        payload = json.loads(STATE_PATH.read_text())
+    except (OSError, ValueError) as e:
+        log.error("state file %s unreadable (%s): starting today's books fresh", STATE_PATH, e)
+        return {}, {}
+    if payload.get("date") != today.isoformat():
+        return {}, {}
+    books = {}
+    for row in payload.get("books", []):
+        b = BreakoutBook.from_dict(row)
+        if b.state == PENDING:
+            b.state, b.note = MISSED, "the runner restarted between the signal and the fill"
+        books[b.underlying] = b
+    seen = {u: int((payload.get("seen") or {}).get(u) or PRE_OPEN) for u in books}
+    log.info("Restored today's books: %s (judged up to %s)",
+             {u: b.state for u, b in books.items()}, seen)
+    return books, seen
+
+
+def fetch_today_bars(client, token: int, today: date) -> pd.DataFrame:
+    from market_data.fetch_index_5min import candles_to_frame
+    bars = regular_bars(candles_to_frame(
+        client.historical_data(token, today, today, "5minute") or []))
+    return bars[bars["date"] == today]
+
+
+def settle_day(books: Dict[str, BreakoutBook], seen: Dict[str, int], fetch,
+               log: logging.Logger) -> None:
+    """After 15:30: judge every unfinished book on today's history to the close.
+    ``fetch(u)`` returns today's bars or None."""
+    for u, b in books.items():
+        if b.state in TERMINAL:
+            continue
+        catch_up(b, fetch(u), seen.get(u, PRE_OPEN), LAST_CLOSE, log)
+        seen[u] = LAST_CLOSE
+        if b.state in (WAITING, PENDING):
+            b.on_time(FLAT_AT, b.last_index or 0.0, b.last_fut or 0.0)
+
+
+def ledger_ids() -> set:
+    if not LEDGER_PATH.exists():
+        return set()
+    out = set()
+    for line in LEDGER_PATH.read_text().splitlines():
+        try:
+            row = json.loads(line)
+            out.add((row["id"], row["state"]))
+        except (ValueError, KeyError):
+            continue
+    return out
+
+
+def append_ledger(book: BreakoutBook, log: logging.Logger) -> None:
+    """One line per finished book. Readers keep the last line per id."""
+    row = book.to_dict()
+    if (row["id"], row["state"]) in ledger_ids():
+        return
+    with open(LEDGER_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+    log.info("ledger: %s %s %s net %s", row["id"], row["state"], row.get("exit_reason") or "",
+             None if row["net_inr"] is None else f"Rs {row['net_inr']:+,.0f}")
+
+
+# ----------------------------------------------------------------- main
+
+def parse_args(argv=None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Camarilla H4/L4 breakout paper runner")
+    ap.add_argument("--mode", choices=["paper"], default="paper",
+                    help="paper only: the strategy failed its backtest (PR #34)")
+    ap.add_argument("--underlyings", default=DEFAULT_UNDERLYINGS,
+                    help="comma-separated; indexes or NIFTY 50 stock symbols")
+    ap.add_argument("--poll-seconds", type=float, default=15.0)
+    ap.add_argument("--force", action="store_true",
+                    help="run on a non-trading day (testing only)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="resolve contracts and levels, write the state file, then exit")
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    load_dotenv(HERE / ".env")
+    today = datetime.now().date()
+    log = setup_logging(today)
+    assert_timezone_ist(log)
+    assert_disk_space_ok([DATA_CACHE, LOG_DIR], log)
+    if not require_trading_day(today, log, force=args.force):
+        return 0
+    _lock = acquire_lock(LOCK_PATH, log, label="camarilla paper runner")  # noqa: F841
+    underlyings = [u.strip().upper() for u in args.underlyings.split(",") if u.strip()]
+    log.info("CAMARILLA H4/L4 BREAKOUT — PAPER — %s — %s", today, underlyings)
+
+    from core.broker import get_market_client
+    from core.broker_throttle import BrokerRateLimiter, throttle_broker
+    from market_data.fetch_index_5min import candles_to_frame
+
+    client = throttle_broker(get_market_client(CONFIG_PATH, cached_only=True),
+                             BrokerRateLimiter(rate_per_sec=1.0, burst=2))
+    contracts, problems = resolve_contracts(client.instruments("NSE"),
+                                            client.instruments("NFO"), underlyings, today)
+    prev = previous_session(today, load_holidays(HOLIDAYS_PATH))
+    restored, seen = load_today_state(today, log)
+    books: Dict[str, BreakoutBook] = {}
+    for u in list(dict.fromkeys(underlyings + sorted(restored))):
+        c = contracts.get(u)
+        if u in restored:                           # carries its own levels: never dropped
+            books[u] = restored[u]
+            if c is None and restored[u].state not in TERMINAL:
+                problems[u] = (problems.get(u, "not resolved")
+                               + "; today's restored book is kept but cannot be priced")
+            continue
+        if c is None:
+            continue
+        try:
+            candles = candles_to_frame(client.historical_data(
+                c["spot_token"], prev - timedelta(days=1), today, "5minute") or [])
+            lv, n = session_levels(regular_bars(candles), prev)
+        except Exception as e:                      # one underlying sits out, loudly
+            problems[u] = f"levels: {type(e).__name__}: {e}"
+            contracts.pop(u)
+            continue
+        if n < 75:
+            log.warning("%s: previous session %s has %d of 75 regular bars; H/L from those",
+                        u, prev, n)
+        books[u] = BreakoutBook(u, today.isoformat(), lv, c["lot"], fut_symbol=c["fut_symbol"])
+        seen[u] = PRE_OPEN
+        log.info("%s levels from %s: L5 %.1f L4 %.1f L3 %.1f C %.1f H3 %.1f H4 %.1f H5 %.1f; "
+                 "future %s lot %d", u, prev, lv.l5, lv.l4, lv.l3, lv.c, lv.h3, lv.h4, lv.h5,
+                 c["fut_symbol"], c["lot"])
+    for u, e in problems.items():
+        log.error("%s: %s", u, e)
+
+    def fetch(u: str) -> Optional[pd.DataFrame]:
+        if u not in contracts:
+            return None
+        try:
+            return fetch_today_bars(client, contracts[u]["spot_token"], today)
+        except Exception as e:
+            log.error("%s: today's 5-minute history unavailable: %s: %s", u, type(e).__name__, e)
+            return None
+
+    def halt_flags() -> dict:
+        return {"all": HALT_ALL_PATH.exists(),
+                "new_entries": HALT_NEW_ENTRIES_PATH.exists() or HALT_NEW_SCOPED.exists()}
+
+    def finish(status: str) -> int:
+        for b in books.values():
+            if b.state in TERMINAL:
+                append_ledger(b, log)
+        stuck = [u for u, b in books.items() if b.state not in TERMINAL]
+        if stuck and status == "done":
+            log.critical("Book(s) unfinished at the end: %s. Paper only, but the record is "
+                         "incomplete; review the log.", stuck)
+            status = "error"
+        write_state(today, books, contracts, problems, seen, status, args.poll_seconds,
+                    halt_flags())
+        return 0 if status in ("done", "stopped") else 1
+
+    if args.dry_run:
+        write_state(today, books, contracts, problems, seen, "dry-run", args.poll_seconds,
+                    halt_flags(), path=DRYRUN_PATH)
+        log.info("Dry run: contracts and levels resolved; wrote %s (the live state file is "
+                 "untouched); not polling.", DRYRUN_PATH.name)
+        return 0 if books else 1
+    if not books:
+        write_state(today, books, contracts, problems, seen, "no books", args.poll_seconds,
+                    halt_flags())
+        log.critical("No underlying has levels today: %s", problems)
+        return 1
+
+    now = datetime.now()
+    open_at = now.replace(hour=MARKET_OPEN[0], minute=MARKET_OPEN[1], second=0, microsecond=0)
+    hard_stop = now.replace(hour=HARD_STOP[0], minute=HARD_STOP[1], second=0, microsecond=0)
+    if now >= hard_stop:
+        log.info("Started after %s: settling today's books from history.",
+                 hard_stop.strftime("%H:%M"))
+        settle_day(books, seen, fetch, log)
+        return finish("done")
+    if now < open_at:
+        sleep_until(open_at, log)
+
+    install_signal_handlers(log)
+    heartbeat = HeartbeatTracker(threshold=SILENT_FAIL_POLLS, sentinel_path=SILENT_FAIL_FLAG,
+                                 log=log)
+    status = "running"
+    try:
+        while True:
+            now = datetime.now()
+            halt = halt_flags()
+            errored = False
+            if not halt["all"]:
+                try:
+                    prices = poll(client, contracts)
+                except Exception as e:
+                    errored = True
+                    log.warning("poll failed: %s: %s", type(e).__name__, e)
+                else:
+                    for u, b in books.items():
+                        if u not in prices:
+                            continue
+                        before = b.state
+                        seen[u] = advance(b, seen[u], now, *prices[u],
+                                          can_enter=not halt["new_entries"],
+                                          fetch_bars=lambda u=u: fetch(u), log=log)
+                        if b.state != before:
+                            log.info("%s: %s -> %s %s", u, before, b.state, b.to_dict())
+                        if b.state in TERMINAL and before not in TERMINAL:
+                            append_ledger(b, log)
+            if heartbeat.record_tick(n_ran=0 if halt["all"] else 1, n_errored=int(errored)):
+                status = "silent-fail"
+                break
+            done = all(b.state in TERMINAL for b in books.values())
+            write_state(today, books, contracts, problems, seen,
+                        "done" if done else status, args.poll_seconds, halt)
+            if done or datetime.now() >= hard_stop:
+                break
+            nxt_boundary = datetime.now().replace(second=2, microsecond=0)
+            nxt_boundary += timedelta(minutes=5 - nxt_boundary.minute % 5)
+            wait = min(args.poll_seconds, (nxt_boundary - datetime.now()).total_seconds())
+            time.sleep(max(1.0, wait))
+    except KeyboardInterrupt:
+        log.info("Stopped: persisting the books as they are.")
+        return finish("stopped")
+    if status == "silent-fail":
+        return finish("silent-fail")
+    if datetime.now() >= hard_stop:
+        settle_day(books, seen, fetch, log)        # quotes failing into the close
+    return finish("done")
+
+if __name__ == "__main__":
+    sys.exit(main())

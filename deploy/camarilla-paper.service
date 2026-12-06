@@ -1,0 +1,44 @@
+[Unit]
+Description=Camarilla H4/L4 breakout PAPER runner — NIFTY, BANKNIFTY futures (paper only)
+Wants=network-online.target
+After=network-online.target
+OnFailure=notify-failure@%n.service
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+# Type=simple so Restart=on-failure recovers a mid-session crash; the runner
+# restores today's books and replays the 5-minute history it missed (a signal
+# then is MISSED, never entered late).
+Type=simple
+# --- EDIT THESE FOR YOUR VPS ---
+User=taleb
+WorkingDirectory=/opt/taleb-karpathy-kite
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Kolkata
+EnvironmentFile=/opt/taleb-karpathy-kite/.env
+# PAPER ONLY: the strategy failed its backtest (research PR #34); the runner
+# accepts no other --mode and never logs in (cached Kotak session only).
+# Add stocks later with --underlyings NIFTY,BANKNIFTY,RELIANCE,... and raise
+# --poll-seconds with the key count (Kotak quotes 40 keys a request).
+ExecStart=/opt/taleb-karpathy-kite/.venv/bin/python -m runners.run_paper_camarilla --underlyings NIFTY,BANKNIFTY --poll-seconds 15
+# -------------------------------
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=0
+StandardOutput=journal
+StandardError=journal
+
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/taleb-karpathy-kite/logs /opt/taleb-karpathy-kite/data_cache /opt/taleb-karpathy-kite
+# NOTE: do NOT set ProtectHome=true if WorkingDirectory is under /root or /home
+# (the unit fails at status=200/CHDIR before ExecStart). See tasks/lessons.md.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

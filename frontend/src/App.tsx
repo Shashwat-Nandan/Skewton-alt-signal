@@ -6,6 +6,7 @@ import { Header } from "@/components/Header";
 import { Home } from "@/pages/Home";
 import { ArbitragePage } from "@/pages/ArbitragePage";
 import { BuyOnGapPage } from "@/pages/BuyOnGapPage";
+import { CamarillaPage } from "@/pages/CamarillaPage";
 import { DashboardLoginPage } from "@/pages/DashboardLoginPage";
 import { DeliveryAccumPage } from "@/pages/DeliveryAccumPage";
 import { DispersionPage } from "@/pages/DispersionPage";
@@ -79,6 +80,7 @@ export default function App() {
           />
           <Route path="/arbitrage" element={<ArbitragePage />} />
           <Route path="/buy-on-gap" element={<BuyOnGapPage />} />
+          <Route path="/camarilla" element={<CamarillaPage />} />
           <Route path="/kalman-pairs" element={<KalmanPairsPage />} />
           <Route path="/kalman-trend" element={<KalmanTrendPage />} />
           <Route path="/ma-momentum" element={<MaMomentumPage />} />

@@ -909,3 +909,74 @@ export type DispersionResponse = {
   books: DispersionBook[];
   runner_silent_fail: boolean;
 };
+
+// ── Camarilla H4/L4 breakout (paper) — backend/routers/camarilla_paper.py ──
+export type CamarillaLevels = {
+  c: number; h3: number; l3: number; h4: number; l4: number; h5: number; l5: number;
+};
+
+export type CamarillaBook = {
+  id: string;
+  underlying: string;
+  day: string;
+  state: "WAITING" | "PENDING" | "OPEN" | "CLOSED" | "NO_SIGNAL" | "MISSED" | string;
+  fut_symbol: string;
+  lot: number;
+  levels: CamarillaLevels;
+  side: "LONG" | "SHORT" | null;
+  signal_hhmm: number | null;
+  signal_close: number | null;
+  entry_hhmm: number | null;
+  entry_index: number | null;
+  entry_fut: number | null;
+  stop: number | null;
+  target: number | null;
+  stop_fut: number | null;
+  target_fut: number | null;
+  flat_at: number;
+  risk_points: number | null;
+  reward_points: number | null;
+  exit_hhmm: number | null;
+  exit_index: number | null;
+  exit_fut: number | null;
+  exit_reason: string | null;
+  points: number | null;
+  costs_inr: number;
+  net_inr: number | null;
+  last_index: number | null;
+  last_fut: number | null;
+  last_hhmm: number | null;
+  note: string;
+};
+
+export type CamarillaGate = {
+  underlying: string;
+  sessions: number;
+  trades: number;
+  wins: number;
+  missed: number;
+  net_inr: number;
+  net_inr_stressed: number;
+  min_trades: number;
+  verdict: "COLLECTING" | "PASS" | "FAIL" | string;
+};
+
+export type CamarillaResponse = {
+  today: {
+    date: string;
+    is_today: boolean;
+    updated_at: string;
+    status: string;
+    stale: boolean;
+    poll_seconds: number;
+    halt: Record<string, boolean>;
+    problems: { underlying: string; error: string }[];
+    books: CamarillaBook[];
+  } | null;
+  state_error: string | null;
+  history: CamarillaBook[];
+  gates: CamarillaGate[];
+  cumulative: { day: string; underlying: string; net_inr: number; cumulative_inr: number }[];
+  silent_fail: boolean;
+  ledger_skipped_lines: number;
+};
