@@ -88,6 +88,7 @@ class CumulativePoint(BaseModel):
 
 class Today(BaseModel):
     date: str
+    is_today: bool          # False: the last session's file; today's run has not written yet
     updated_at: str
     status: str
     stale: bool
@@ -115,13 +116,16 @@ def _read_today(now: datetime):
         p = json.loads(path.read_text())
         books = [Book(**b) for b in p.get("books", [])]
         updated = datetime.fromisoformat(p["updated_at"])
+        day = str(p["date"])
     except Exception as e:                       # a corrupt file is an error, not empty
         logger.warning("camarilla state unreadable: %s", e)
         return None, f"{STATE_NAME} unreadable: {type(e).__name__}: {e}"
     poll = float(p.get("poll_seconds") or 15.0)
     stale = (p.get("status") == "running"
              and now - updated > timedelta(seconds=max(120.0, 4 * poll)))
-    return Today(date=p["date"], updated_at=p["updated_at"], status=p.get("status", "?"),
+    # Runner and backend both run on IST wall-clock (TZ=Asia/Kolkata in both units).
+    return Today(date=day, is_today=day == now.date().isoformat(),
+                 updated_at=p["updated_at"], status=p.get("status", "?"),
                  stale=stale, poll_seconds=poll, halt=p.get("halt") or {},
                  problems=p.get("problems") or [], books=books), None
 

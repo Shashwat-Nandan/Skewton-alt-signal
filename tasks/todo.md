@@ -81,6 +81,21 @@ defaults: 5-minute bars, flat at 15:20, costs charged.
   empty chart, clipped ladder labels, wrapped minus signs and a phone overflow.
 - Not verified: a live session (the first one is the first trading day after
   the owner installs the timer and restarts the backend).
+- Code review (2026-12-06), fixed: a restored book is never dropped when a
+  lookup fails; closes not seen live (restart, failed polls, HALT_ALL, a poll
+  > 60 s late) are judged from freshly fetched history, unknown ones make a
+  waiting book MISSED; a start after 15:30 settles the day from history;
+  --dry-run writes its own file; the page labels an old session "Last
+  session"; a state file without a date is an error, not a 500. Each fix has a
+  test, and each test fails with its fix removed. Kotak same-day history call
+  checked on the host (2026-12-04: 74 bars, the 15:25 close missing — a
+  flatten after a missing 15:20 bar is noted on the trade).
+- NSE session change from 2026-12-07 (owner asked to account for it;
+  source: press reports of NSE's 2026-12-03 circulars): cash/index unchanged
+  09:15-15:30; stock and non-expiring index F&O to 15:45, expiring index F&O
+  stop 15:30 on expiry day; closing auction 15:30-15:40; final settlement
+  VWAP 15:00-15:30. No change here: the rules read the index (ends 15:30), and
+  the 15:20 flat is inside both futures closes.
 - Differences from the backtest, by design: the paper fill is the future's LTP
   (the backtest used the index open), and stops/targets fill at the polled
   price, not exactly at the level.

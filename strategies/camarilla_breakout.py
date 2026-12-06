@@ -18,6 +18,12 @@ at the front-month FUTURE's price at that moment:
   the index. A price already through either fills there at once (a gap).
 * ``on_time(hhmm, index_px, fut_px)`` flattens an open trade at 15:20.
 
+Session times from 2026-12-07 (NSE circulars of 2026-12-03, as reported; the
+circulars themselves not read): the cash market and so the index stay 09:15-
+15:30; non-expiring index futures trade to 15:45, expiring ones stop at 15:30
+on their expiry day. The rules read the index, so they end with it: the 15:20
+flat stays as backtested, and it is inside both futures closes.
+
 ``research.camarilla_pivots.session_trade("B", ...)`` is the backtest of the
 same rules; tests/test_camarilla_breakout.py checks the two agree on side,
 entry bar, exit bar and exit reason over random sessions.

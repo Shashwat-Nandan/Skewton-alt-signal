@@ -12,13 +12,21 @@ Session:
      master; the previous session's H/L/C from Kotak 5-minute history (one call
      each). No 15:25 bar for the previous session = no levels = that
      underlying sits out today, loudly.
-  4. Restore today's book after a restart; replay 5-minute history over any
-     time the runner was not watching (a signal then is MISSED, never entered
-     late; an open trade's stop/target is checked on those bars).
+  4. Restore today's books after a restart. A restored book is never dropped,
+     even when a lookup fails: it carries its own levels.
   5. Poll one batched quote (index + future of every underlying) every
      --poll-seconds and just after each 5-minute boundary. The index LTP at a
      boundary is that bar's close; an entry fills at the future's LTP on the
      same poll. Flat at 15:20.
+  6. Every book remembers the last bar close it judged. Bar closes it did not
+     see live (a restart, failed polls, HALT_ALL, a poll more than
+     LIVE_TOLERANCE_S after the boundary) are judged from freshly fetched
+     5-minute history: a signal there is MISSED, never entered late; an open
+     trade's stop/target/15:20 exit is checked on those bars. Bars the
+     history does not have either: a waiting book is MISSED (its first close
+     is unknown), an open book's gap is noted.
+  7. Started after 15:30, or still holding at 15:30: the day is settled from
+     history before exiting.
 
 Writes data_cache/camarilla_paper_state.json (today's live view, every poll)
 and appends each finished book to data_cache/camarilla_paper_ledger.jsonl
@@ -60,6 +68,9 @@ from core.runner_common import (
 )
 from strategies.camarilla_breakout import (
     CLOSED,
+    ENTRY_FIRST,
+    ENTRY_LAST,
+    FLAT_AT,
     MISSED,
     NO_SIGNAL,
     OPEN,
@@ -86,6 +97,10 @@ QUOTE_BATCH = 40                 # Kotak rejects 50 keys in one call
 SILENT_FAIL_POLLS = 20           # ~5 minutes of failed polls at 15 s
 REGULAR_FIRST, REGULAR_LAST = 915, 1525   # bar STARTS of the regular session
 TERMINAL = {CLOSED, NO_SIGNAL, MISSED}
+PRE_OPEN = 910                   # the boundary before the first bar close (09:20)
+LAST_CLOSE = 1530
+LIVE_TOLERANCE_S = 60            # a boundary polled later than this is judged from history
+DRYRUN_PATH = DATA_CACHE / "camarilla_paper_state.dryrun.json"
 
 
 def setup_logging(today: date) -> logging.Logger:
@@ -201,6 +216,42 @@ def replay(book: BreakoutBook, today_bars: pd.DataFrame, after: int, upto: int) 
                 book.on_time(r.hhmm, r.close, r.close + basis)
                 if book.state != OPEN:
                     book.note = "exit reconstructed from 5-minute history after a restart"
+                    if r.hhmm > FLAT_AT:
+                        book.note += (f"; the {FLAT_AT:04d} bar is missing from the history, "
+                                      f"so it was flattened at the {r.hhmm:04d} close")
+
+
+def bar_closes(after: int, upto: int) -> List[int]:
+    """Regular bar closes (09:20..15:30) in (after, upto]."""
+    out, t = [], add_minutes(after, 5)
+    while t <= upto:
+        if 920 <= t <= LAST_CLOSE:
+            out.append(t)
+        t = add_minutes(t, 5)
+    return out
+
+
+def catch_up(book: BreakoutBook, bars: Optional[pd.DataFrame], after: int, upto: int,
+             log: logging.Logger) -> None:
+    """Judge the bar closes in (after, upto] that were not seen live, from
+    ``bars`` (today's regular bars from history; None when the call failed)."""
+    if bars is not None:
+        replay(book, bars, after, upto)
+        present = set(bars["hhmm"])
+    else:
+        present = set()
+    missing = [t for t in bar_closes(after, upto) if t not in present]
+    if not missing:
+        return
+    span = f"{missing[0]:04d}-{missing[-1]:04d}" if len(missing) > 1 else f"{missing[0]:04d}"
+    if book.state == WAITING and any(ENTRY_FIRST <= t <= ENTRY_LAST for t in missing):
+        book.state = MISSED
+        book.note = (f"bar close(s) {span} were not seen and are not in the history, "
+                     "so the first close beyond H4/L4 is unknown")
+        log.error("%s: %s", book.underlying, book.note)
+    elif book.state == OPEN:
+        book.note = f"bar close(s) {span} not seen and not in the history: stop/target unchecked there"
+        log.error("%s: %s", book.underlying, book.note)
 
 
 def step(book: BreakoutBook, now: int, boundary: Optional[int], index_px: float,
@@ -213,6 +264,30 @@ def step(book: BreakoutBook, now: int, boundary: Optional[int], index_px: float,
         book.on_bar_close(boundary, index_px, can_enter=can_enter)
         book.on_price(now, index_px, fut_px)
     book.on_time(now, index_px, fut_px)
+
+
+def advance(book: BreakoutBook, seen: int, now: datetime, index_px: float, fut_px: float,
+            can_enter: bool, fetch_bars, log: logging.Logger) -> int:
+    """One poll for one book; returns the last bar close now judged.
+
+    The boundary just passed is judged live only when this poll is within
+    LIVE_TOLERANCE_S of it (the LTP is then that bar's close). Every earlier
+    unjudged close, and a boundary polled too late, is judged from history
+    (``fetch_bars()``, fetched now so it has the latest bars)."""
+    b_now = boundary_at_or_before(now)
+    b_time = now.replace(hour=b_now // 100, minute=b_now % 100, second=0, microsecond=0)
+    live = (now - b_time).total_seconds() <= LIVE_TOLERANCE_S
+    new = None
+    if b_now > seen:
+        upto = add_minutes(b_now, -5) if live else b_now
+        if upto > seen:
+            log.warning("%s: bar closes after %04d up to %04d were not seen live; judging "
+                        "them from history", book.underlying, seen, upto)
+            catch_up(book, fetch_bars(), seen, upto, log)
+        new = b_now if live else None
+        seen = b_now
+    step(book, hhmm_of(now), new, index_px, fut_px, can_enter=can_enter)
+    return seen
 
 
 def poll(client, contracts: Dict[str, dict]) -> Dict[str, Tuple[float, float]]:
@@ -235,39 +310,64 @@ def poll(client, contracts: Dict[str, dict]) -> Dict[str, Tuple[float, float]]:
 # ----------------------------------------------------------------- files
 
 def write_state(today: date, books: Dict[str, BreakoutBook], contracts: Dict[str, dict],
-                problems: Dict[str, str], last_boundary: int, status: str,
-                poll_seconds: float, halt: dict) -> None:
+                problems: Dict[str, str], seen: Dict[str, int], status: str,
+                poll_seconds: float, halt: dict, path: Optional[Path] = None) -> None:
     rows = []
     for u, b in books.items():
-        rows.append({**b.to_dict(), "spot_key": contracts[u]["spot_key"],
-                     "fut_key": contracts[u]["fut_key"], "expiry": contracts[u]["expiry"]})
+        c = contracts.get(u, {})
+        rows.append({**b.to_dict(), "spot_key": c.get("spot_key"), "fut_key": c.get("fut_key"),
+                     "expiry": c.get("expiry"), "seen": seen.get(u)})
     payload = {"date": today.isoformat(), "updated_at": datetime.now().isoformat(timespec="seconds"),
-               "status": status, "poll_seconds": poll_seconds, "last_boundary": last_boundary,
+               "status": status, "poll_seconds": poll_seconds, "seen": seen,
                "halt": halt, "books": rows,
                "problems": [{"underlying": u, "error": e} for u, e in sorted(problems.items())]}
-    DATA_CACHE.mkdir(parents=True, exist_ok=True)
-    durable_write_text(STATE_PATH, json.dumps(payload, indent=2, default=str))
+    target = path or STATE_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    durable_write_text(target, json.dumps(payload, indent=2, default=str))
 
 
-def load_today_state(today: date, log: logging.Logger) -> Tuple[Dict[str, BreakoutBook], int]:
+def load_today_state(today: date, log: logging.Logger) -> Tuple[Dict[str, BreakoutBook],
+                                                                Dict[str, int]]:
+    """Today's books and, per book, the last bar close it judged."""
     if not STATE_PATH.exists():
-        return {}, 0
+        return {}, {}
     try:
         payload = json.loads(STATE_PATH.read_text())
     except (OSError, ValueError) as e:
         log.error("state file %s unreadable (%s): starting today's books fresh", STATE_PATH, e)
-        return {}, 0
+        return {}, {}
     if payload.get("date") != today.isoformat():
-        return {}, 0
+        return {}, {}
     books = {}
     for row in payload.get("books", []):
         b = BreakoutBook.from_dict(row)
         if b.state == PENDING:
             b.state, b.note = MISSED, "the runner restarted between the signal and the fill"
         books[b.underlying] = b
-    log.info("Restored today's books: %s",
-             {u: b.state for u, b in books.items()})
-    return books, int(payload.get("last_boundary") or 0)
+    seen = {u: int((payload.get("seen") or {}).get(u) or PRE_OPEN) for u in books}
+    log.info("Restored today's books: %s (judged up to %s)",
+             {u: b.state for u, b in books.items()}, seen)
+    return books, seen
+
+
+def fetch_today_bars(client, token: int, today: date) -> pd.DataFrame:
+    from market_data.fetch_index_5min import candles_to_frame
+    bars = regular_bars(candles_to_frame(
+        client.historical_data(token, today, today, "5minute") or []))
+    return bars[bars["date"] == today]
+
+
+def settle_day(books: Dict[str, BreakoutBook], seen: Dict[str, int], fetch,
+               log: logging.Logger) -> None:
+    """After 15:30: judge every unfinished book on today's history to the close.
+    ``fetch(u)`` returns today's bars or None."""
+    for u, b in books.items():
+        if b.state in TERMINAL:
+            continue
+        catch_up(b, fetch(u), seen.get(u, PRE_OPEN), LAST_CLOSE, log)
+        seen[u] = LAST_CLOSE
+        if b.state in (WAITING, PENDING):
+            b.on_time(FLAT_AT, b.last_index or 0.0, b.last_fut or 0.0)
 
 
 def ledger_ids() -> set:
@@ -332,58 +432,85 @@ def main(argv=None) -> int:
     contracts, problems = resolve_contracts(client.instruments("NSE"),
                                             client.instruments("NFO"), underlyings, today)
     prev = previous_session(today, load_holidays(HOLIDAYS_PATH))
-    restored, last_boundary = load_today_state(today, log)
+    restored, seen = load_today_state(today, log)
     books: Dict[str, BreakoutBook] = {}
-    today_bars: Dict[str, pd.DataFrame] = {}
-    for u, c in list(contracts.items()):
+    for u in list(dict.fromkeys(underlyings + sorted(restored))):
+        c = contracts.get(u)
+        if u in restored:                           # carries its own levels: never dropped
+            books[u] = restored[u]
+            if c is None and restored[u].state not in TERMINAL:
+                problems[u] = (problems.get(u, "not resolved")
+                               + "; today's restored book is kept but cannot be priced")
+            continue
+        if c is None:
+            continue
         try:
             candles = candles_to_frame(client.historical_data(
                 c["spot_token"], prev - timedelta(days=1), today, "5minute") or [])
-            bars = regular_bars(candles)
-            lv, n = session_levels(bars, prev)
+            lv, n = session_levels(regular_bars(candles), prev)
         except Exception as e:                      # one underlying sits out, loudly
             problems[u] = f"levels: {type(e).__name__}: {e}"
-            log.error("%s sits out today: %s", u, problems[u])
             contracts.pop(u)
             continue
         if n < 75:
             log.warning("%s: previous session %s has %d of 75 regular bars; H/L from those",
                         u, prev, n)
-        today_bars[u] = bars[bars["date"] == today]
-        books[u] = restored.get(u) or BreakoutBook(u, today.isoformat(), lv, c["lot"],
-                                                   fut_symbol=c["fut_symbol"])
+        books[u] = BreakoutBook(u, today.isoformat(), lv, c["lot"], fut_symbol=c["fut_symbol"])
+        seen[u] = PRE_OPEN
         log.info("%s levels from %s: L5 %.1f L4 %.1f L3 %.1f C %.1f H3 %.1f H4 %.1f H5 %.1f; "
                  "future %s lot %d", u, prev, lv.l5, lv.l4, lv.l3, lv.c, lv.h3, lv.h4, lv.h5,
                  c["fut_symbol"], c["lot"])
     for u, e in problems.items():
         log.error("%s: %s", u, e)
 
-    now = datetime.now()
-    halt = {"all": HALT_ALL_PATH.exists(),
-            "new_entries": HALT_NEW_ENTRIES_PATH.exists() or HALT_NEW_SCOPED.exists()}
-    if args.dry_run or not books:
-        write_state(today, books, contracts, problems, last_boundary,
-                    "dry-run" if args.dry_run else "no books", args.poll_seconds, halt)
-        if not books:
-            log.critical("No underlying has levels today: %s", problems)
-            return 1
-        log.info("Dry run: contracts and levels resolved; not polling.")
-        return 0
+    def fetch(u: str) -> Optional[pd.DataFrame]:
+        if u not in contracts:
+            return None
+        try:
+            return fetch_today_bars(client, contracts[u]["spot_token"], today)
+        except Exception as e:
+            log.error("%s: today's 5-minute history unavailable: %s: %s", u, type(e).__name__, e)
+            return None
 
+    def halt_flags() -> dict:
+        return {"all": HALT_ALL_PATH.exists(),
+                "new_entries": HALT_NEW_ENTRIES_PATH.exists() or HALT_NEW_SCOPED.exists()}
+
+    def finish(status: str) -> int:
+        for b in books.values():
+            if b.state in TERMINAL:
+                append_ledger(b, log)
+        stuck = [u for u, b in books.items() if b.state not in TERMINAL]
+        if stuck and status == "done":
+            log.critical("Book(s) unfinished at the end: %s. Paper only, but the record is "
+                         "incomplete; review the log.", stuck)
+            status = "error"
+        write_state(today, books, contracts, problems, seen, status, args.poll_seconds,
+                    halt_flags())
+        return 0 if status in ("done", "stopped") else 1
+
+    if args.dry_run:
+        write_state(today, books, contracts, problems, seen, "dry-run", args.poll_seconds,
+                    halt_flags(), path=DRYRUN_PATH)
+        log.info("Dry run: contracts and levels resolved; wrote %s (the live state file is "
+                 "untouched); not polling.", DRYRUN_PATH.name)
+        return 0 if books else 1
+    if not books:
+        write_state(today, books, contracts, problems, seen, "no books", args.poll_seconds,
+                    halt_flags())
+        log.critical("No underlying has levels today: %s", problems)
+        return 1
+
+    now = datetime.now()
     open_at = now.replace(hour=MARKET_OPEN[0], minute=MARKET_OPEN[1], second=0, microsecond=0)
     hard_stop = now.replace(hour=HARD_STOP[0], minute=HARD_STOP[1], second=0, microsecond=0)
     if now >= hard_stop:
-        log.info("Started after %s: nothing to do.", hard_stop.strftime("%H:%M"))
-        return 0
+        log.info("Started after %s: settling today's books from history.",
+                 hard_stop.strftime("%H:%M"))
+        settle_day(books, seen, fetch, log)
+        return finish("done")
     if now < open_at:
         sleep_until(open_at, log)
-    # What the runner did not watch: history up to the last boundary.
-    current = boundary_at_or_before(datetime.now())
-    for u, b in books.items():
-        replay(b, today_bars[u], last_boundary, current)
-        if b.state in TERMINAL:
-            append_ledger(b, log)
-    last_boundary = max(last_boundary, current)
 
     install_signal_handlers(log)
     heartbeat = HeartbeatTracker(threshold=SILENT_FAIL_POLLS, sentinel_path=SILENT_FAIL_FLAG,
@@ -392,8 +519,7 @@ def main(argv=None) -> int:
     try:
         while True:
             now = datetime.now()
-            halt = {"all": HALT_ALL_PATH.exists(),
-                    "new_entries": HALT_NEW_ENTRIES_PATH.exists() or HALT_NEW_SCOPED.exists()}
+            halt = halt_flags()
             errored = False
             if not halt["all"]:
                 try:
@@ -402,25 +528,22 @@ def main(argv=None) -> int:
                     errored = True
                     log.warning("poll failed: %s: %s", type(e).__name__, e)
                 else:
-                    b_now = boundary_at_or_before(now)
-                    new = b_now if b_now > last_boundary else None
-                    if new is not None and add_minutes(last_boundary, 5) < new and last_boundary:
-                        log.warning("bar closes after %d up to %d were not seen; their "
-                                    "signals cannot be judged", last_boundary, new)
                     for u, b in books.items():
+                        if u not in prices:
+                            continue
                         before = b.state
-                        step(b, hhmm_of(now), new, *prices[u], can_enter=not halt["new_entries"])
+                        seen[u] = advance(b, seen[u], now, *prices[u],
+                                          can_enter=not halt["new_entries"],
+                                          fetch_bars=lambda u=u: fetch(u), log=log)
                         if b.state != before:
                             log.info("%s: %s -> %s %s", u, before, b.state, b.to_dict())
                         if b.state in TERMINAL and before not in TERMINAL:
                             append_ledger(b, log)
-                    if new is not None:
-                        last_boundary = new
             if heartbeat.record_tick(n_ran=0 if halt["all"] else 1, n_errored=int(errored)):
                 status = "silent-fail"
                 break
             done = all(b.state in TERMINAL for b in books.values())
-            write_state(today, books, contracts, problems, last_boundary,
+            write_state(today, books, contracts, problems, seen,
                         "done" if done else status, args.poll_seconds, halt)
             if done or datetime.now() >= hard_stop:
                 break
@@ -429,20 +552,13 @@ def main(argv=None) -> int:
             wait = min(args.poll_seconds, (nxt_boundary - datetime.now()).total_seconds())
             time.sleep(max(1.0, wait))
     except KeyboardInterrupt:
-        status = "stopped"
         log.info("Stopped: persisting the books as they are.")
-    stuck = [u for u, b in books.items() if b.state in (OPEN, PENDING)]
-    if stuck:
-        status = "error" if status == "running" else status
-        log.critical("Book(s) still open at the end: %s. Paper only, but the record is "
-                     "incomplete; review the log.", stuck)
-    write_state(today, books, contracts, problems, last_boundary,
-                "done" if not stuck and status == "running" else status, args.poll_seconds, halt)
-    for b in books.values():
-        if b.state in TERMINAL:
-            append_ledger(b, log)
-    return 0 if (not stuck and status in ("running", "stopped")) else 1
-
+        return finish("stopped")
+    if status == "silent-fail":
+        return finish("silent-fail")
+    if datetime.now() >= hard_stop:
+        settle_day(books, seen, fetch, log)        # quotes failing into the close
+    return finish("done")
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -484,7 +484,7 @@ sudo systemctl enable --now camarilla-paper.timer
 systemctl list-timers camarilla-paper.timer   # next fire: next weekday 09:13 IST
 ```
 
-**Smoke-test first (no orders, no login; writes only the state file):**
+**Smoke-test first (no orders, no login; writes only `data_cache/camarilla_paper_state.dryrun.json`, never the live state file):**
 
 ```bash
 TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --force
@@ -492,7 +492,7 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --forc
 
 **Files:** `data_cache/camarilla_paper_state.json` (today, rewritten every poll) and `data_cache/camarilla_paper_ledger.jsonl` (one line per underlying per day; readers keep the last line per id).
 
-**Restarts:** a crash restarts (`Restart=on-failure`); the runner restores today's books and replays the 5-minute history it missed. A signal in that gap is recorded **MISSED** and never entered late; an open trade's stop/target is checked on those bars and its exit is marked "reconstructed". A signal between the alert and the fill is MISSED too.
+**Gaps and restarts:** every book remembers the last 5-minute close it judged. Closes it did not see live — a restart (`Restart=on-failure`), failed polls, `HALT_ALL`, or a poll more than 60 s after the boundary — are judged from freshly fetched 5-minute history: a signal there is recorded **MISSED** and never entered late; an open trade's stop/target/15:20 exit is checked on those bars and marked "reconstructed". Closes the history does not have either make a waiting book MISSED (its first close is unknown). A restored book is never dropped, even if a lookup fails on restart. Started after 15:30 (or still holding at 15:30), the runner settles the day from history before exiting.
 
 **Silent failure:** 20 failed polls in a row (~5 min) touch `data_cache/camarilla_paper_silent_fail.flag` and exit 1, so `notify-failure@` pages and systemd restarts it. The dashboard shows a red banner while the file exists; `rm` it once quotes are healthy.
 

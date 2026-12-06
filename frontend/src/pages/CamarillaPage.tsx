@@ -377,15 +377,21 @@ export function CamarillaPage() {
 
       <section className="space-y-3">
         <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-          Today
+          {today && !today.is_today ? `Last session — ${today.date}` : "Today"}
         </h2>
+        {today && !today.is_today && (
+          <p className="text-sm text-muted-foreground">
+            The runner has not written today's book yet (it starts at 09:13 IST on trading
+            days). If it is past 09:15 on a trading day, check the camarilla-paper unit.
+          </p>
+        )}
         {today?.books.length ? (
           <div className="grid grid-cols-1 gap-4">
             {today.books.map((b) => <BookCard key={b.id} book={b} />)}
           </div>
         ) : (
           <p className="text-sm text-muted-foreground">
-            No book for today yet. The runner starts at 09:10 IST on trading days and writes
+            No book for today yet. The runner starts at 09:13 IST on trading days and writes
             the levels before the open.
           </p>
         )}

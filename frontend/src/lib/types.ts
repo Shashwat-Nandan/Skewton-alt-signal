@@ -964,6 +964,7 @@ export type CamarillaGate = {
 export type CamarillaResponse = {
   today: {
     date: string;
+    is_today: boolean;
     updated_at: string;
     status: string;
     stale: boolean;

@@ -164,9 +164,9 @@ def test_a_restart_turns_a_pending_fill_into_missed(tmp_path, monkeypatch):
     b = _book()
     b.on_bar_close(1000, 24215.0)
     contracts = {"NIFTY": {"spot_key": "s", "fut_key": "f", "expiry": "2026-12-29"}}
-    rp.write_state(TODAY, {"NIFTY": b}, contracts, {}, 1000, "running", 15.0, {})
-    books, last = rp.load_today_state(TODAY, rp.logging.getLogger("t"))
-    assert books["NIFTY"].state == cb.MISSED and last == 1000
+    rp.write_state(TODAY, {"NIFTY": b}, contracts, {}, {"NIFTY": 1000}, "running", 15.0, {})
+    books, seen = rp.load_today_state(TODAY, rp.logging.getLogger("t"))
+    assert books["NIFTY"].state == cb.MISSED and seen == {"NIFTY": 1000}
     assert rp.load_today_state(date(2026, 12, 8), rp.logging.getLogger("t"))[0] == {}
 
 
@@ -179,3 +179,169 @@ def test_the_runner_never_asks_for_a_trading_login():
     src = (rp.HERE / "runners" / "run_paper_camarilla.py").read_text()
     assert "get_market_client(CONFIG_PATH, cached_only=True)" in src
     assert "get_trading_client" not in src and "place_order" not in src
+
+
+# --- review fixes (2026-12-06) ---------------------------------------------------
+
+LOG = rp.logging.getLogger("t")
+
+
+def _at(hhmm: int, sec: int = 2):
+    return rp.datetime(2026, 12, 7, hhmm // 100, hhmm % 100, sec)
+
+
+def test_failed_polls_across_a_signal_never_enter_a_later_close():
+    """Quotes down 10:03-10:11: the 10:05 close above H4 is in history, so the
+    book records it MISSED and must not go long on the 10:15 close."""
+    b = _book()
+    seen = rp.advance(b, 1000, _at(1000), 24100.0, 24200.0, True, lambda: None, LOG)
+    hist = _bars(TODAY, {1000: (24200, 24215, 24200, 24212)})     # closes 10:05
+    seen = rp.advance(b, seen, _at(1015), 24230.0, 24340.0, True, lambda: hist, LOG)
+    assert b.state == cb.MISSED and b.signal_hhmm == 1005 and b.entry_fut is None
+    assert seen == 1015
+
+
+def test_unseen_bars_missing_from_history_make_a_waiting_book_missed():
+    b = _book()
+    seen = rp.advance(b, 1000, _at(1000), 24100.0, 24200.0, True, lambda: None, LOG)
+    rp.advance(b, seen, _at(1015), 24230.0, 24340.0, True, lambda: None, LOG)
+    assert b.state == cb.MISSED and "first close" in b.note
+
+
+def test_a_stop_during_failed_polls_is_booked_from_history():
+    b = _book()
+    seen = rp.advance(b, 955, _at(1000), 24215.0, 24330.0, True, lambda: None, LOG)
+    assert b.state == cb.OPEN
+    hist = _bars(TODAY, {1000: (24200, 24205, 24140, 24150)}, fill=24200.0)
+    rp.advance(b, seen, _at(1015), 24180.0, 24295.0, True, lambda: hist, LOG)
+    assert b.exit_reason == "STOP" and b.exit_hhmm == 1000 and "reconstructed" in b.note
+
+
+def test_a_boundary_polled_late_is_judged_from_history_not_the_stale_price():
+    """A restart at 10:04:58 whose first poll lands at 10:06:30: the LTP then is
+    not the 10:05 close."""
+    b = _book()
+    hist = _bars(TODAY, {1000: (24200, 24205, 24195, 24200)})     # 10:05 close inside the band
+    seen = rp.advance(b, rp.PRE_OPEN, _at(1006, 30), 24260.0, 24370.0, True, lambda: hist, LOG)
+    assert b.state == cb.WAITING and seen == 1005
+
+
+def test_an_on_time_boundary_is_judged_live():
+    b = _book()
+    rp.advance(b, 1000, _at(1005, 3), 24215.0, 24330.0, True, lambda: pytest.fail("no fetch"), LOG)
+    assert b.state == cb.OPEN and b.entry_fut == 24330.0
+
+
+def test_settle_day_closes_an_open_book_at_15_20_from_history():
+    b = _book()
+    rp.step(b, 1400, 1400, 24215.0, 24330.0, can_enter=True)
+    w = cb.BreakoutBook("BANKNIFTY", TODAY.isoformat(), LV, lot=30)
+    hist = _bars(TODAY, {1515: (24200, 24205, 24195, 24190)}, fill=24200.0)
+    rp.settle_day({"NIFTY": b, "BANKNIFTY": w}, {"NIFTY": 1515, "BANKNIFTY": 1515},
+                  lambda u: hist, LOG)
+    assert b.exit_reason == "TIME" and b.exit_index == 24190.0
+    assert w.state == cb.NO_SIGNAL
+
+
+def _run_main(monkeypatch, tmp_path, restored=None, history_error=False):
+    """main() with a fake Kotak client; returns (rc, dry-run payload)."""
+    for name in ("STATE_PATH", "LEDGER_PATH", "LOCK_PATH", "DRYRUN_PATH", "SILENT_FAIL_FLAG",
+                 "HALT_NEW_SCOPED"):
+        monkeypatch.setattr(rp, name, tmp_path / name.lower())
+    monkeypatch.setattr(rp, "DATA_CACHE", tmp_path)
+    monkeypatch.setattr(rp, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(rp, "assert_timezone_ist", lambda log: None)
+    monkeypatch.setattr(rp, "assert_disk_space_ok", lambda *a: None)
+    monkeypatch.setattr(rp, "require_trading_day", lambda *a, **k: True)
+    monkeypatch.setattr(rp, "load_holidays", lambda p: set())
+    # The real setup_logging reconfigures the root logger for the whole test run.
+    monkeypatch.setattr(rp, "setup_logging", lambda today: rp.logging.getLogger("t"))
+
+    class Client:
+        def instruments(self, seg):
+            if seg == "NSE":
+                return [{"tradingsymbol": "NIFTY 50", "instrument_token": 1}]
+            return [{"name": "NIFTY", "instrument_type": "FUT", "expiry": date(2099, 1, 1),
+                     "tradingsymbol": "NIFTY99JANFUT", "lot_size": 65}]
+
+        def historical_data(self, *a):
+            raise rp.RuntimeError("Kotak 503") if history_error else NotImplementedError
+
+    import core.broker as broker
+    monkeypatch.setattr(broker, "get_market_client", lambda *a, **k: Client())
+    if restored is not None:
+        c = {"NIFTY": {"spot_key": "s", "fut_key": "f", "expiry": "2099-01-01"}}
+        rp.write_state(rp.datetime.now().date(), {"NIFTY": restored}, c, {}, {"NIFTY": 1100},
+                       "running", 15.0, {})
+    before = rp.STATE_PATH.read_text() if rp.STATE_PATH.exists() else None
+    rc = rp.main(["--dry-run", "--force", "--underlyings", "NIFTY"])
+    assert (rp.STATE_PATH.read_text() if rp.STATE_PATH.exists() else None) == before
+    return rc, json.loads(rp.DRYRUN_PATH.read_text())
+
+
+def test_a_restored_open_trade_survives_a_failed_history_call(monkeypatch, tmp_path):
+    b = cb.BreakoutBook("NIFTY", rp.datetime.now().date().isoformat(), LV, lot=65)
+    rp.step(b, 1100, 1100, 24215.0, 24330.0, can_enter=True)
+    rc, payload = _run_main(monkeypatch, tmp_path, restored=b, history_error=True)
+    assert rc == 0 and [r["state"] for r in payload["books"]] == ["OPEN"]
+    assert payload["seen"] == {"NIFTY": 1100}
+
+
+def test_dry_run_never_touches_the_live_state_file(monkeypatch, tmp_path):
+    rc, payload = _run_main(monkeypatch, tmp_path, history_error=True)
+    assert rc == 1 and payload["status"] == "dry-run" and payload["books"] == []
+    assert not rp.STATE_PATH.exists()
+
+
+def test_a_restart_after_15_30_settles_an_open_trade_from_history(monkeypatch, tmp_path):
+    """Quotes failed into the close, the runner exited 1, systemd restarted it
+    at 15:45: the open trade must be closed at 15:20 from history and
+    reach the ledger, not stay OPEN for good."""
+    class At1545(rp.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 7, 15, 45)
+
+    monkeypatch.setattr(rp, "datetime", At1545)
+    b = _book()
+    rp.step(b, 1400, 1400, 24215.0, 24330.0, can_enter=True)
+    candles = [{"date": f"2026-12-07T{r.start // 100:02d}:{r.start % 100:02d}:00+05:30",
+                "open": r.open, "high": r.high, "low": r.low, "close": r.close}
+               for r in _bars(TODAY, {1515: (24200, 24205, 24185, 24190)}, fill=24200.0
+                              ).itertuples()]
+
+    class Client:
+        def instruments(self, seg):
+            if seg == "NSE":
+                return [{"tradingsymbol": "NIFTY 50", "instrument_token": 1}]
+            return [{"name": "NIFTY", "instrument_type": "FUT", "expiry": date(2099, 1, 1),
+                     "tradingsymbol": "NIFTY99JANFUT", "lot_size": 65}]
+
+        def historical_data(self, token, frm, to, interval):
+            return candles
+
+    for name in ("STATE_PATH", "LEDGER_PATH", "LOCK_PATH", "DRYRUN_PATH", "SILENT_FAIL_FLAG",
+                 "HALT_NEW_SCOPED"):
+        monkeypatch.setattr(rp, name, tmp_path / name.lower())
+    monkeypatch.setattr(rp, "LOG_DIR", tmp_path)
+    for name in ("assert_timezone_ist", "assert_disk_space_ok"):
+        monkeypatch.setattr(rp, name, lambda *a: None)
+    monkeypatch.setattr(rp, "require_trading_day", lambda *a, **k: True)
+    monkeypatch.setattr(rp, "load_holidays", lambda p: set())
+    # The real setup_logging reconfigures the root logger for the whole test run.
+    monkeypatch.setattr(rp, "setup_logging", lambda today: rp.logging.getLogger("t"))
+    import core.broker as broker
+    monkeypatch.setattr(broker, "get_market_client", lambda *a, **k: Client())
+    rp.write_state(TODAY, {"NIFTY": b}, {}, {}, {"NIFTY": 1400}, "running", 15.0, {})
+    assert rp.main(["--force", "--underlyings", "NIFTY"]) == 0
+    row = json.loads(rp.LEDGER_PATH.read_text().splitlines()[-1])
+    assert row["state"] == "CLOSED" and row["exit_reason"] == "TIME" and row["exit_index"] == 24190
+
+
+def test_a_missing_15_20_bar_flattens_at_the_next_close_and_says_so():
+    """Kotak's history often lacks the late bars (2026-12-04 had no 15:25 close)."""
+    b = _book()
+    rp.step(b, 1400, 1400, 24215.0, 24330.0, can_enter=True)
+    rp.replay(b, _bars(TODAY, {1520: (24200, 24205, 24185, 24190)}, fill=24200.0,
+                       drop={1515}), 1400, 1530)
+    assert b.exit_reason == "TIME" and b.exit_hhmm == 1525 and "1520 bar is missing" in b.note

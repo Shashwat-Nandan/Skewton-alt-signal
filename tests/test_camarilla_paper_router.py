@@ -43,7 +43,7 @@ def _trade(day: str, exit_index: float, exit_fut: float, u: str = "NIFTY") -> cb
 def test_today_shows_the_signal_entry_stop_target_and_planned_exit(cache):
     b = cb.BreakoutBook("NIFTY", "2026-12-07", LV, lot=65, fut_symbol="NIFTY26DECFUT")
     rp.step(b, 1000, 1000, 24215.0, 24330.0, can_enter=True)
-    rp.write_state(date(2026, 12, 7), {"NIFTY": b}, CONTRACTS, {}, 1000, "running", 15.0,
+    rp.write_state(date(2026, 12, 7), {"NIFTY": b}, CONTRACTS, {}, {"NIFTY": 1000}, "running", 15.0,
                    {"all": False, "new_entries": False})
     t = cr.camarilla_paper().today
     row = t.books[0]
@@ -54,8 +54,9 @@ def test_today_shows_the_signal_entry_stop_target_and_planned_exit(cache):
 
 
 def test_a_runner_that_stopped_writing_is_stale(cache):
-    b = cb.BreakoutBook("NIFTY", "2026-12-07", LV, lot=65)
-    rp.write_state(date(2026, 12, 7), {"NIFTY": b}, CONTRACTS, {}, 1000, "running", 15.0, {})
+    b = cb.BreakoutBook("NIFTY", date.today().isoformat(), LV, lot=65)
+    rp.write_state(date.today(), {"NIFTY": b}, CONTRACTS, {}, {"NIFTY": 1000}, "running", 15.0,
+                   {})
     assert cr.camarilla_paper().today.stale is False
     assert cr._read_today(datetime.now() + timedelta(minutes=5))[0].stale is True
 
@@ -113,3 +114,18 @@ def test_route_is_behind_the_dashboard_session(tmp_path, cache):
             assert r.status_code == 200 and r.json()["history"] == []
     finally:
         db.reset_for_tests(None)
+
+
+def test_yesterdays_file_is_not_shown_as_today(cache):
+    b = cb.BreakoutBook("NIFTY", "2026-12-04", LV, lot=65)
+    rp.write_state(date(2026, 12, 4), {"NIFTY": b}, CONTRACTS, {}, {}, "done", 15.0, {})
+    t, _ = cr._read_today(datetime(2026, 12, 7, 9, 0))
+    assert t.is_today is False
+    assert cr._read_today(datetime(2026, 12, 4, 16, 0))[0].is_today is True
+
+
+def test_a_state_file_without_a_date_is_an_error_not_a_500(cache):
+    (cache / cr.STATE_NAME).write_text(json.dumps({"updated_at": "2026-12-07T10:00:00",
+                                                   "books": []}))
+    r = cr.camarilla_paper()
+    assert r.today is None and "date" in r.state_error
