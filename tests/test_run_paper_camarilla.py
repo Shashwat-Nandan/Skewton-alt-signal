@@ -602,3 +602,47 @@ def test_a_short_history_outage_at_start_up_recovers_every_name(monkeypatch, tmp
     s.history_fails = lambda name, t: t < rp.datetime(2026, 12, 7, 9, 8)
     rc, books, _ = _play(monkeypatch, tmp_path, s)
     assert rc == 0 and {b["state"] for b in books.values()} == {"NO_SIGNAL"}
+
+
+def _fifty(session):
+    session.names = ["NIFTY", "BANKNIFTY", *(f"S{k:02d}" for k in range(50))]
+    session.history_s = 1                    # the throttle's pace
+    return session
+
+
+def test_a_flaky_history_service_still_loads_every_name_by_the_open(monkeypatch, tmp_path):
+    """2026-12-24, 15:28: Kotak's history failed about every other call for minutes
+    ("circuit breaker is open"); a fixed 20 s wait after each loaded 3 of 52."""
+    s = _fifty(_Session(lambda u, hhmm: LV.c))
+    calls = []
+
+    def fails(name, t):
+        calls.append(name)
+        return len(calls) % 5 < 2 or rp.datetime(2026, 12, 7, 9, 6) < t < rp.datetime(
+            2026, 12, 7, 9, 7)
+
+    s.history_fails = fails
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and n == 52 and {b["state"] for b in books.values()} == {"NO_SIGNAL"}
+
+
+@pytest.mark.parametrize("lacking,state", [(2, "NO_SIGNAL"), (99, "NO_LEVELS")])
+def test_an_answer_without_the_previous_session_is_asked_again(monkeypatch, tmp_path, lacking,
+                                                               state):
+    """Kotak answered two-day requests with one day. A few tries later it was
+    whole; a session that stays incomplete sits out, and holds up nobody."""
+    s = _Session(lambda u, hhmm: LV.c)
+    base, asked = s.historical_data, []
+
+    def partial(token, frm, to, interval):
+        rows = base(token, frm, to, interval)
+        if token == 0 and frm < TODAY:
+            asked.append(1)
+            if len(asked) <= lacking:
+                return [r for r in rows if not r["date"].startswith(str(PREV))]
+        return rows
+
+    s.historical_data = partial
+    rc, books, _ = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and books["NIFTY"]["state"] == state
+    assert books["TCS"]["state"] == "NO_SIGNAL" and len(asked) <= 4

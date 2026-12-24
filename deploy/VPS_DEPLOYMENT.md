@@ -502,7 +502,7 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --forc
 
 **Universe:** `NIFTY50` in `--underlyings` stands for the constituents in `market_data/nifty50_weights.csv`; refresh that file at an index reconstitution (`python -m market_data.fetch_index_weights`). A name without levels sits out and gets a `NO_LEVELS` ledger row. A 5-minute close more than 8% from the previous close is taken as a corporate action and not traded.
 
-**Slow or missing data:** loading levels stops at 09:14 and the names not loaded sit out. A name the broker returns no price for is flagged on the page after 2 minutes, with a Telegram page if it is an open trade or an index; an open trade is then judged on 5-minute history, one bar late.
+**Slow or missing data:** failed or incomplete history calls are retried until 09:14, then loading stops and the names not loaded sit out. A name the broker returns no price for is flagged on the page after 2 minutes, with a Telegram page if it is an open trade or an index; an open trade is then judged on 5-minute history, one bar late.
 
 **Entry limit:** BANKNIFTY is not entered more than 0.2% beyond H4/L4 (`MAX_ENTRY_SLIP`, owner 2026-12-24); the signal is recorded as SKIPPED. No other name has a limit.
 

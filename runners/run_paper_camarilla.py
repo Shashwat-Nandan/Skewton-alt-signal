@@ -104,10 +104,12 @@ NIFTY50_GROUP = "NIFTY50"
 NIFTY50_PATH = HERE / "market_data" / "nifty50_weights.csv"
 # Furthest an entry may be beyond H4/L4 (owner, 2026-12-24: BANKNIFTY only).
 MAX_ENTRY_SLIP = {"BANKNIFTY": 0.002}
-LEVEL_RETRY_WAIT_S = 20
-LEVEL_ATTEMPTS = 5               # per name, when other names do load
+LEVEL_RETRY_MAX_S = 20           # wait after failures in a row: 2, 4, 8, 16, 20 s
+LEVEL_ATTEMPTS = 6               # per name on a network error, when other names do load
+PARTIAL_ATTEMPTS = 4             # per name on an answer without the whole previous session
 LEVELS_DEADLINE = (9, 14)        # no history call for levels starts after this
 LATE_START_LEVELS_S = 180        # ...or this long after a start later than that
+DRY_RUN_LEVELS_S = 540           # a dry run gets what the 09:05 start has
 RESTART_LEVELS_S = 30            # ...or this long when restored trades are waiting
 BACKFILL_BATCH = 10              # history calls (1 s each) between two quote polls
 ABSENT_ALERT_S = 120             # no price this long: flagged on the page
@@ -213,15 +215,20 @@ def regular_bars(candles: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values(["date", "start"]).reset_index(drop=True)
 
 
+class IncompleteSession(RuntimeError):
+    """History answered without what the levels need. Kotak does this for a while
+    and then serves the full session (seen 2026-12-24), so it is worth retrying."""
+
+
 def session_levels(bars: pd.DataFrame, prev: date):
     """(Levels, n_bars) from the previous session, as the backtest builds them:
     high and low of the regular bars, close of the 15:25 bar."""
     day = bars[bars["date"] == prev]
     if day.empty:
-        raise RuntimeError(f"no 5-minute bars for the previous session {prev}")
+        raise IncompleteSession(f"no 5-minute bars for the previous session {prev}")
     last = day[day["start"] == REGULAR_LAST]
     if last.empty:
-        raise RuntimeError(f"previous session {prev} has no 15:25 bar, so no close")
+        raise IncompleteSession(f"previous session {prev} has no 15:25 bar, so no close")
     lv = camarilla(float(day["high"].max()), float(day["low"].min()),
                    float(last["close"].iloc[0]))
     return lv, len(day)
@@ -532,13 +539,16 @@ def main(argv=None) -> int:
     began = datetime.now()
     deadline = began.replace(hour=LEVELS_DEADLINE[0], minute=LEVELS_DEADLINE[1], second=0,
                              microsecond=0)
-    if any(b.state not in TERMINAL for b in books.values()):
+    if args.dry_run:
+        deadline = began + timedelta(seconds=DRY_RUN_LEVELS_S)
+    elif any(b.state not in TERMINAL for b in books.values()):
         deadline = began + timedelta(seconds=RESTART_LEVELS_S)
     elif began >= deadline:
         deadline = began + timedelta(seconds=LATE_START_LEVELS_S)
     queue = [u for u in underlyings if u in contracts and u not in books]
     attempts: Dict[str, int] = {}
     last_error: Dict[str, str] = {}
+    in_a_row = 0
     while queue:
         u = queue.pop(0)
         c = contracts[u]
@@ -549,21 +559,26 @@ def main(argv=None) -> int:
             continue
         try:
             lv, n = levels_for(c)
-        except BrokerNetworkError as e:             # back of the queue, until the deadline
+        except (BrokerNetworkError, IncompleteSession) as e:
             attempts[u] = attempts.get(u, 0) + 1
             last_error[u] = f"{type(e).__name__}: {e}"
-            if books and attempts[u] >= LEVEL_ATTEMPTS:
+            partial = isinstance(e, IncompleteSession)
+            if (attempts[u] >= PARTIAL_ATTEMPTS if partial
+                    else books and attempts[u] >= LEVEL_ATTEMPTS):
                 problems[u] = f"levels: {last_error[u]}"
                 contracts.pop(u)
                 continue
-            log.warning("%s: history call failed (%s); will retry", u, e)
-            queue.append(u)
-            time.sleep(LEVEL_RETRY_WAIT_S)
+            log.warning("%s: no levels yet (%s); will retry", u, e)
+            # An index soon again, a stock after the others.
+            queue.insert(5 if u in INDEX_SPOT else len(queue), u)
+            in_a_row = 0 if partial else in_a_row + 1
+            time.sleep(min(LEVEL_RETRY_MAX_S, 2 ** max(1, in_a_row)))
             continue
         except Exception as e:                      # one underlying sits out, loudly
             problems[u] = f"levels: {type(e).__name__}: {e}"
             contracts.pop(u)
             continue
+        in_a_row = 0
         if n < 75:
             log.warning("%s: previous session %s has %d of 75 regular bars; H/L from those",
                         u, prev, n)

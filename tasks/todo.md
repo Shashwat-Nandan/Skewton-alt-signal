@@ -37,7 +37,12 @@ trades -Rs 2,343. Far too few to judge; the gate (40 per underlying) stands.
       a 09:14 deadline; an open trade without a price pages and is judged on
       history. The card shows the future's and the spot's move (2026-12-24: a
       NIFTY short +5 points on the index was -12 on the future, basis 45 -> 62).
-- [ ] 6. Dry run with 52 names after the market closes; deploy.
+- [x] 6. Dry run with 52 names, 2026-12-24 after the close. The first loaded 3 of
+      52: Kotak's history was failing (503), and some two-day requests came
+      back with one day. The loader now retries incomplete answers, backs off
+      2-20 s, keeps the indexes near the front. Second run, service still
+      flaky: 52 of 52 in 4 minutes, 6 retries.
+- [ ] 7. Deploy; check the first 52-name session, 2026-12-28.
 
 # Camarilla H4/L4 breakout — PAPER plan (2026-12-06) — APPROVED by owner 2026-12-06
 
