@@ -112,6 +112,18 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
+/** Points the spot has moved in the trade's favour. The money is on the future,
+ * whose gap to spot changes, so the two can have opposite signs. */
+function spotPoints(b: CamarillaBook): number | null {
+  const now = b.exit_index ?? b.last_index;
+  if (now == null || b.entry_index == null) return null;
+  return (now - b.entry_index) * (b.side === "SHORT" ? -1 : 1);
+}
+
+function formatSigned(v: number | null): string {
+  return v == null ? "—" : `${v > 0 ? "+" : ""}${formatNum(v, 1)}`;
+}
+
 /** The trade ticket: what to enter, where it stops, where it takes profit. */
 function SignalTicket({ book }: { book: CamarillaBook }) {
   const lv = book.levels;
@@ -224,8 +236,11 @@ function SignalTicket({ book }: { book: CamarillaBook }) {
             )}
             <span className={pnlClass(book.net_inr)}>{formatINR(book.net_inr)}</span>
             <span className="text-xs text-muted-foreground">
-              {" "}({formatNum(book.points, 1)} pts, costs {formatINR(book.costs_inr)})
+              {" "}after costs {formatINR(book.costs_inr)}
             </span>
+            <div className="text-xs text-muted-foreground">
+              future {formatSigned(book.points)} pts · spot {formatSigned(spotPoints(book))} pts
+            </div>
           </Field>
         </div>
       )}
@@ -367,7 +382,10 @@ function HealthBanner({ data }: { data: CamarillaResponse }) {
   if (t?.stale) issues.push(`The runner has not written since ${t.updated_at}.`);
   if (t?.halt?.all) issues.push("HALT_ALL is set: the book is frozen.");
   if (t?.halt?.new_entries) issues.push("Entries are halted: new signals are marked missed.");
-  for (const p of t?.problems ?? []) issues.push(`${p.underlying} sits out today: ${p.error}`);
+  const booked = new Set((t?.books ?? []).map((b) => b.underlying));
+  for (const p of t?.problems ?? []) {
+    issues.push(`${p.underlying}${booked.has(p.underlying) ? "" : " sits out today"}: ${p.error}`);
+  }
   if (data.ledger_skipped_lines) {
     issues.push(`${data.ledger_skipped_lines} unreadable ledger line(s) skipped.`);
   }
@@ -583,7 +601,8 @@ export function CamarillaPage() {
           {data.history_total > data.history.length
             ? `Newest ${data.history.length} of ${data.history_total} rows. ` : ""}
           Days without a signal are not listed. Stop and target are spot levels (the index, or the share price); the trade is the future,
-          so its fills include the futures basis. Net is after brokerage, STT, charges and
+          so P&L follows the future and
+          can differ in sign from the spot move. Net is after brokerage, STT, charges and
           slippage.
         </p>
       </section>

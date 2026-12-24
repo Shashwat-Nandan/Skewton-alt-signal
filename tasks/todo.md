@@ -31,7 +31,13 @@ trades -Rs 2,343. Far too few to judge; the gate (40 per underlying) stands.
 - [x] 2. NIFTY50 group, tiered polling, a missing price no longer stops the rest.
 - [x] 3. Sit-out days in the ledger (2026-12-09 NIFTY left no trace).
 - [x] 4. Page and API for 52 names; units and VPS_DEPLOYMENT §3.6.
-- [ ] 5. Dry run with 52 names after the market closes; deploy.
+- [x] 5. Review of PR #38, fixed: a stock that never prints is flagged, not an
+      outage; the split check runs at each close, not on the first quote; a
+      close quoted live is kept while history is backfilled; loading levels has
+      a 09:14 deadline; an open trade without a price pages and is judged on
+      history. The card shows the future's and the spot's move (2026-12-24: a
+      NIFTY short +5 points on the index was -12 on the future, basis 45 -> 62).
+- [ ] 6. Dry run with 52 names after the market closes; deploy.
 
 # Camarilla H4/L4 breakout — PAPER plan (2026-12-06) — APPROVED by owner 2026-12-06
 

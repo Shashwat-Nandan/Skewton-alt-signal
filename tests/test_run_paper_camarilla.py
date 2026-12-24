@@ -403,6 +403,9 @@ class _Session:
         self.t = rp.datetime(2026, 12, 7, 9, 5)
         self.names = ["NIFTY", "BANKNIFTY", "TCS"]
         self.requests = []
+        self.dead = set()             # keys the broker answers for without a price
+        self.history_s = 0.0          # how long one history call takes
+        self.history_fails = lambda name, t: False
 
     def sleep(self, seconds):
         self.t += rp.timedelta(seconds=seconds)
@@ -425,9 +428,14 @@ class _Session:
             px = self.path(u, now)
             out[f"NSE:{rp.INDEX_SPOT.get(u, u)}"] = {"last_price": px}
             out[f"NFO:{u}FUT"] = {"last_price": px + 10}
-        return {k: out[k] for k in keys}
+        return {k: out.get(k, {"last_price": self.path(k.split(":")[1].removesuffix("FUT"), now)})
+                for k in keys if k not in self.dead}
 
     def historical_data(self, token, frm, to, interval):
+        self.sleep(self.history_s)
+        if self.history_fails(self.names[token], self.t):
+            from core.broker.errors import BrokerNetworkError
+            raise BrokerNetworkError("history timed out")
         rows = []
         for d in (PREV, TODAY):
             for b in _bars(d, {1000: (24100, 24200, 24100, 24100),
@@ -445,7 +453,7 @@ class _Session:
         return rows
 
 
-def _play(monkeypatch, tmp_path, session):
+def _play(monkeypatch, tmp_path, session, pages=None):
     class Clock(rp.datetime):
         @classmethod
         def now(cls, tz=None):
@@ -470,7 +478,9 @@ def _play(monkeypatch, tmp_path, session):
     monkeypatch.setattr(rp, "sleep_until", lambda t, log: setattr(session, "t", t))
     monkeypatch.setattr(broker, "get_market_client", lambda *a, **k: session)
     monkeypatch.setattr(throttle, "throttle_broker", lambda client, limiter: client)
-    rc = rp.main(["--underlyings", "NIFTY,BANKNIFTY,TCS"])
+    monkeypatch.setattr(rp, "alert_operator",
+                        lambda log, text: (pages if pages is not None else []).append(text))
+    rc = rp.main(["--underlyings", ",".join(session.names)])
     rows = [json.loads(x) for x in rp.LEDGER_PATH.read_text().splitlines()]
     return rc, {r["underlying"]: r for r in rows}, len(rows)
 
@@ -510,3 +520,85 @@ def test_between_closes_a_waiting_stock_costs_no_quotes(monkeypatch, tmp_path):
     _play(monkeypatch, tmp_path, s)
     off_boundary = [n for t, n in s.requests if t % 5]
     assert off_boundary and set(off_boundary) == {4}            # the two indexes only
+
+
+# --- review of PR #38 (2026-12-24) -------------------------------------------------
+
+def test_a_stock_that_never_prints_is_flagged_not_an_outage(monkeypatch, tmp_path):
+    """Once every other book is done, only the dead name is asked for. That used
+    to count as an outage: exit 1, restart and a page every five minutes."""
+    s = _Session(lambda u, hhmm: LV.c)
+    s.dead = {"NFO:TCSFUT"}
+    pages = []
+    rc, books, n = _play(monkeypatch, tmp_path, s, pages)
+    assert rc == 0 and not rp.SILENT_FAIL_FLAG.exists()
+    assert books["TCS"]["state"] == "NO_SIGNAL" and n == 3   # settled from history at the close
+    problems = json.loads(rp.STATE_PATH.read_text())["problems"]
+    assert "no price from the broker since 09:15" in problems[0]["error"]
+    assert pages == []                                       # a waiting stock does not page
+
+
+def test_an_open_trade_without_a_price_pages_and_still_gets_its_stop(monkeypatch, tmp_path):
+    def path(u, hhmm):
+        if hhmm >= 1100:
+            s.dead = {"NFO:TCSFUT"}
+        if u != "TCS" or hhmm < 1000:
+            return LV.c
+        return 24215.0 if hhmm < 1200 else 24100.0           # through the stop at 12:00
+
+    s = _Session(path)
+    pages, booked = [], {}
+    real = rp.append_ledger
+    monkeypatch.setattr(rp, "append_ledger", lambda b, log: (
+        booked.setdefault(b.underlying, rp.hhmm_of(s.t)), real(b, log)))
+    rc, books, _ = _play(monkeypatch, tmp_path, s, pages)
+    assert rc == 0 and len(pages) == 1 and "TCS no price" in pages[0]
+    assert booked["TCS"] <= 1206             # a bar late, not at the end-of-day settlement
+    assert books["TCS"]["exit_reason"] == "STOP" and books["TCS"]["exit_hhmm"] == 1155
+    assert "reconstructed" in books["TCS"]["note"]
+
+
+def test_a_backfill_does_not_lose_the_close_quoted_live(monkeypatch, tmp_path):
+    """Quotes are down 10:59-11:05 and return 2 s after the 11:05 close, where 20 of
+    60 stocks break out. A second a history call is over the 60 s live window,
+    yet every breakout was quoted live and must be entered."""
+    stocks = [f"S{k:02d}" for k in range(60)]
+
+    def path(u, hhmm):
+        return 24215.0 if u in stocks[40:] and hhmm >= 1105 else LV.c
+
+    s = _Session(path, outage=(1059, 1105))
+    s.names = ["NIFTY", "BANKNIFTY", *stocks]
+    monkeypatch.setattr(rp, "SILENT_FAIL_POLLS", 1000)       # this is about the backfill
+    slowed = []
+    base = s.historical_data
+
+    def slow(token, frm, to, interval):
+        if rp.hhmm_of(s.t) >= 1059:
+            s.sleep(1.5)
+            slowed.append(token)
+        return base(token, frm, to, interval)
+
+    s.historical_data = slow
+    rc, books, _ = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and len(slowed) >= 60
+    assert {books[u]["state"] for u in stocks[40:]} == {"CLOSED"}
+    assert {books[u]["signal_hhmm"] for u in stocks[40:]} == {1105}
+    assert {books[u]["state"] for u in stocks[:40]} == {"NO_SIGNAL"}
+
+
+def test_a_hung_history_service_cannot_hold_up_the_open(monkeypatch, tmp_path):
+    """Every call hangs 60 s. Loading must stop by 09:15, not an hour later."""
+    s = _Session(lambda u, hhmm: LV.c)
+    s.names = ["NIFTY", "BANKNIFTY", *(f"S{k:02d}" for k in range(50))]
+    s.history_s, s.history_fails = 60, lambda name, t: True
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 1 and n == 52 and {b["state"] for b in books.values()} == {"NO_LEVELS"}
+    assert s.t <= rp.datetime(2026, 12, 7, 9, 15, 30)
+
+
+def test_a_short_history_outage_at_start_up_recovers_every_name(monkeypatch, tmp_path):
+    s = _Session(lambda u, hhmm: LV.c)
+    s.history_fails = lambda name, t: t < rp.datetime(2026, 12, 7, 9, 8)
+    rc, books, _ = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and {b["state"] for b in books.values()} == {"NO_SIGNAL"}

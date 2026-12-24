@@ -227,11 +227,14 @@ def test_without_a_limit_any_distance_is_entered_as_backtested():
     assert b.entry_fut is not None
 
 
-def test_a_split_is_not_traded_as_a_breakdown():
-    """A 1:1 bonus halves the price: far below L4, and no trade at all."""
+def test_a_split_is_not_traded_even_when_the_first_quote_is_stale():
+    """A 1:1 bonus halves the price, far below L4. At 09:15:00 the LTP can still
+    be the old close, so checking the first quote alone would let it through."""
     b = _book()
-    b.on_price(915, LV.c / 2, LV.c / 2)
-    assert b.state == cb.SKIPPED and "corporate action" in b.note
+    b.on_price(915, LV.c, LV.c)                     # stale
+    b.on_bar_close(920, LV.c / 2)
+    b.on_price(920, LV.c / 2, LV.c / 2)
+    assert b.state == cb.SKIPPED and "corporate action" in b.note and b.entry_fut is None
     normal = _book()
-    normal.on_price(915, LV.c * 1.05, LV.c * 1.05)
-    assert normal.state == cb.WAITING
+    normal.on_bar_close(920, LV.c * 1.05)           # a real gap up is still a signal
+    assert normal.state == cb.PENDING

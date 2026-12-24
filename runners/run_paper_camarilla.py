@@ -105,7 +105,12 @@ NIFTY50_PATH = HERE / "market_data" / "nifty50_weights.csv"
 # Furthest an entry may be beyond H4/L4 (owner, 2026-12-24: BANKNIFTY only).
 MAX_ENTRY_SLIP = {"BANKNIFTY": 0.002}
 LEVEL_RETRY_WAIT_S = 20
-LEVEL_RETRIES = 6                # in all, so an outage cannot hold up the open
+LEVEL_ATTEMPTS = 5               # per name, when other names do load
+LEVELS_DEADLINE = (9, 14)        # no history call for levels starts after this
+LATE_START_LEVELS_S = 180        # ...or this long after a start later than that
+RESTART_LEVELS_S = 30            # ...or this long when restored trades are waiting
+BACKFILL_BATCH = 10              # history calls (1 s each) between two quote polls
+ABSENT_ALERT_S = 120             # no price this long: flagged on the page
 QUOTE_BATCH = 40                 # Kotak rejects 50 keys in one call
 SILENT_FAIL_POLLS = 20           # ~5 minutes of failed polls at 15 s
 REGULAR_FIRST, REGULAR_LAST = 915, 1525   # bar STARTS of the regular session
@@ -294,13 +299,19 @@ def step(book: BreakoutBook, now: int, boundary: Optional[int], index_px: float,
     book.on_time(now, index_px, fut_px)
 
 
-def unseen_upto(seen: int, now: datetime) -> Tuple[int, bool]:
-    """(last bar close that must come from history, is the boundary just passed
-    still live). Nothing is unseen when the first is not after ``seen``."""
+def is_live(now: datetime) -> bool:
+    """Is a quote taken at ``now`` still the close of the bar just ended?"""
+    b = boundary_at_or_before(now)
+    b_time = now.replace(hour=b // 100, minute=b % 100, second=0, microsecond=0)
+    return (now - b_time).total_seconds() <= LIVE_TOLERANCE_S
+
+
+def unseen_upto(seen: int, now: datetime, have_close: bool) -> int:
+    """The last bar close that must come from history. ``have_close``: a quote
+    taken live at the boundary just passed is in hand. Nothing is unseen when
+    this is not after ``seen``."""
     b_now = boundary_at_or_before(now)
-    b_time = now.replace(hour=b_now // 100, minute=b_now % 100, second=0, microsecond=0)
-    live = (now - b_time).total_seconds() <= LIVE_TOLERANCE_S
-    return (add_minutes(b_now, -5) if live else b_now), live
+    return add_minutes(b_now, -5) if have_close else b_now
 
 
 def due(books: Dict[str, BreakoutBook], seen: Dict[str, int], contracts: Dict[str, dict],
@@ -314,31 +325,40 @@ def due(books: Dict[str, BreakoutBook], seen: Dict[str, int], contracts: Dict[st
 
 
 def advance(book: BreakoutBook, seen: int, now: datetime, index_px: float, fut_px: float,
-            can_enter: bool, fetch_bars, log: logging.Logger) -> int:
+            can_enter: bool, fetch_bars, log: logging.Logger,
+            close_px: Optional[float] = None) -> int:
     """One poll for one book; returns the last bar close now judged.
 
-    The boundary just passed is judged live only when this poll is within
-    LIVE_TOLERANCE_S of it (the LTP is then that bar's close). Every earlier
-    unjudged close, and a boundary polled too late, is judged from history
-    (``fetch_bars()``, fetched now so it has the latest bars)."""
+    ``close_px`` is the spot quoted live at the boundary just passed, if any
+    (this poll's own price when it is itself that early). It judges that bar
+    however late this runs. Every earlier unjudged close comes from history
+    (``fetch_bars()``, fetched now so it has the latest bars), and then this
+    poll's price is not acted on: it is old by the time history arrives. An
+    entry armed here fills on the next poll."""
+    if close_px is None and is_live(now):
+        close_px = index_px
     b_now = boundary_at_or_before(now)
-    upto, live = unseen_upto(seen, now)
-    new = None
-    if b_now > seen:
-        if upto > seen:
-            log.warning("%s: bar closes after %04d up to %04d were not seen live; judging "
-                        "them from history", book.underlying, seen, upto)
-            catch_up(book, fetch_bars(), seen, upto, log)
-        new = b_now if live else None
-        seen = b_now
+    upto = unseen_upto(seen, now, close_px is not None)
+    if upto > seen:
+        log.warning("%s: bar closes after %04d up to %04d were not seen live; judging "
+                    "them from history", book.underlying, seen, upto)
+        catch_up(book, fetch_bars(), seen, upto, log)
+        if close_px is not None:
+            book.on_bar_close(b_now, close_px, can_enter=can_enter)
+        return b_now
+    new = b_now if b_now > seen else None
+    if new is not None and close_px != index_px:
+        book.on_bar_close(new, close_px, can_enter=can_enter)    # judged on its own close
+        new = None
     step(book, hhmm_of(now), new, index_px, fut_px, can_enter=can_enter)
-    return seen
+    return max(seen, b_now)
 
 
 def poll(client, contracts: Dict[str, dict]) -> Dict[str, Tuple[float, float]]:
     """{underlying: (index LTP, future LTP)}, leaving out a name without both
-    prices (its book does not move on this poll). A failed request raises: with
-    50 names one untraded contract must not stop the rest, an outage must."""
+    prices. A failed request raises, and so does an answer with no price at all
+    when an index was asked for (an index always has one). Stocks alone coming
+    back empty is not an outage: they are tracked and flagged by the caller."""
     keys = [k for c in contracts.values() for k in (c["spot_key"], c["fut_key"])]
     quoted: Dict[str, dict] = {}
     for i in range(0, len(keys), QUOTE_BATCH):
@@ -349,7 +369,7 @@ def poll(client, contracts: Dict[str, dict]) -> Dict[str, Tuple[float, float]]:
         fut = (quoted.get(c["fut_key"]) or {}).get("last_price")
         if idx and fut:
             out[u] = (float(idx), float(fut))
-    if contracts and not out:
+    if not out and any(u in INDEX_SPOT for u in contracts):
         raise RuntimeError(f"no LTP for any of {len(contracts)} underlyings")
     return out
 
@@ -453,6 +473,11 @@ def append_row(row: dict, log: logging.Logger) -> None:
 
 # ----------------------------------------------------------------- main
 
+def alert_operator(log: logging.Logger, text: str) -> None:
+    from runners.run_paper_pairs import alert_operator as send
+    send(log, text)
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Camarilla H4/L4 breakout paper runner")
     ap.add_argument("--mode", choices=["paper"], default="paper",
@@ -481,6 +506,7 @@ def main(argv=None) -> int:
     log.info("CAMARILLA H4/L4 BREAKOUT — PAPER — %s — %s", today, underlyings)
 
     from core.broker import get_market_client
+    from core.broker.errors import BrokerNetworkError
     from core.broker_throttle import BrokerRateLimiter, throttle_broker
     from market_data.fetch_index_5min import candles_to_frame
 
@@ -491,38 +517,49 @@ def main(argv=None) -> int:
     prev = previous_session(today, load_holidays(HOLIDAYS_PATH))
     restored, seen = load_today_state(today, log)
     books: Dict[str, BreakoutBook] = {}
-    retries_left = LEVEL_RETRIES
 
-    def levels_for(u: str, c: dict):
-        """Levels from history; a network error is retried once, a missing bar is not."""
-        nonlocal retries_left
-        from core.broker.errors import BrokerNetworkError
-        for attempt in (1, 2):
-            try:
-                candles = candles_to_frame(client.historical_data(
-                    c["spot_token"], prev - timedelta(days=1), today, "5minute") or [])
-                return session_levels(regular_bars(candles), prev)
-            except BrokerNetworkError as e:
-                if attempt == 2 or retries_left <= 0:
-                    raise
-                retries_left -= 1
-                log.warning("%s: history call failed (%s); retrying in %d s", u, e,
-                            LEVEL_RETRY_WAIT_S)
-                time.sleep(LEVEL_RETRY_WAIT_S)
+    def levels_for(c: dict):
+        candles = candles_to_frame(client.historical_data(
+            c["spot_token"], prev - timedelta(days=1), today, "5minute") or [])
+        return session_levels(regular_bars(candles), prev)
 
-    for u in list(dict.fromkeys(underlyings + sorted(restored))):
-        c = contracts.get(u)
-        if u in restored:                           # carries its own levels: never dropped
-            books[u] = restored[u]
-            books[u].max_entry_slip = MAX_ENTRY_SLIP.get(u)
-            if c is None and restored[u].state not in TERMINAL:
-                problems[u] = (problems.get(u, "not resolved")
-                               + "; today's restored book is kept but cannot be priced")
-            continue
-        if c is None:
+    for u, b in restored.items():                   # carry their own levels: never dropped
+        books[u] = b
+        b.max_entry_slip = MAX_ENTRY_SLIP.get(u)
+        if u not in contracts and b.state not in TERMINAL:
+            problems[u] = (problems.get(u, "not resolved")
+                           + "; today's restored book is kept but cannot be priced")
+    began = datetime.now()
+    deadline = began.replace(hour=LEVELS_DEADLINE[0], minute=LEVELS_DEADLINE[1], second=0,
+                             microsecond=0)
+    if any(b.state not in TERMINAL for b in books.values()):
+        deadline = began + timedelta(seconds=RESTART_LEVELS_S)
+    elif began >= deadline:
+        deadline = began + timedelta(seconds=LATE_START_LEVELS_S)
+    queue = [u for u in underlyings if u in contracts and u not in books]
+    attempts: Dict[str, int] = {}
+    last_error: Dict[str, str] = {}
+    while queue:
+        u = queue.pop(0)
+        c = contracts[u]
+        if datetime.now() >= deadline:
+            problems[u] = ("levels: not loaded by the deadline"
+                           + (f" ({last_error[u]})" if u in last_error else ""))
+            contracts.pop(u)
             continue
         try:
-            lv, n = levels_for(u, c)
+            lv, n = levels_for(c)
+        except BrokerNetworkError as e:             # back of the queue, until the deadline
+            attempts[u] = attempts.get(u, 0) + 1
+            last_error[u] = f"{type(e).__name__}: {e}"
+            if books and attempts[u] >= LEVEL_ATTEMPTS:
+                problems[u] = f"levels: {last_error[u]}"
+                contracts.pop(u)
+                continue
+            log.warning("%s: history call failed (%s); will retry", u, e)
+            queue.append(u)
+            time.sleep(LEVEL_RETRY_WAIT_S)
+            continue
         except Exception as e:                      # one underlying sits out, loudly
             problems[u] = f"levels: {type(e).__name__}: {e}"
             contracts.pop(u)
@@ -591,6 +628,39 @@ def main(argv=None) -> int:
     if now < open_at:
         sleep_until(open_at, log)
 
+    closes: Dict[str, Tuple[int, float]] = {}       # the spot quoted live at a boundary
+    absent: Dict[str, datetime] = {}                # first poll without a price
+
+    def note_change(b: BreakoutBook, before: str) -> None:
+        if b.state != before:
+            log.info("%s: %s -> %s %s", b.underlying, before, b.state, b.to_dict())
+        if b.state in TERMINAL and before not in TERMINAL:
+            append_ledger(b, log)
+
+    def watch_absent(asked: Dict[str, dict], prices: dict, now: datetime) -> None:
+        """A name the broker answers for without a price. Flagged on the page
+        after ABSENT_ALERT_S, with a page to the operator for an open trade or an
+        index; an open trade is judged on history bars meanwhile."""
+        for u in prices:
+            if absent.pop(u, None) and problems.pop(u, None):
+                log.info("%s: priced again", u)
+        for u in sorted(set(asked) - set(prices)):
+            b = books[u]
+            since = absent.setdefault(u, now)
+            if (now - since).total_seconds() < ABSENT_ALERT_S:
+                continue
+            if u not in problems:
+                problems[u] = f"no price from the broker since {since:%H:%M} ({b.state})"
+                log.error("%s: %s", u, problems[u])
+                if b.state == OPEN or u in INDEX_SPOT:
+                    alert_operator(log, f"Camarilla PAPER: {u} {problems[u]}")
+            upto = add_minutes(boundary_at_or_before(now), -5)   # a bar late, but complete
+            if b.state == OPEN and upto > seen[u]:
+                before = b.state
+                catch_up(b, fetch(u), seen[u], upto, log)
+                seen[u] = upto
+                note_change(b, before)
+
     install_signal_handlers(log)
     heartbeat = HeartbeatTracker(threshold=SILENT_FAIL_POLLS, sentinel_path=SILENT_FAIL_FLAG,
                                  log=log)
@@ -601,42 +671,39 @@ def main(argv=None) -> int:
             halt = halt_flags()
             errored = False
             asked = due(books, seen, contracts, now)
+            backfilled = False
             if asked and not halt["all"]:
                 try:
                     prices = poll(client, asked)
-                    gaps = [u for u in prices if unseen_upto(seen[u], now)[0] > seen[u]]
-                    if gaps:
-                        # History first (a second a name), then act on fresh prices.
-                        for u in gaps:
-                            upto = unseen_upto(seen[u], now)[0]
-                            log.warning("%s: bar closes after %04d up to %04d were not seen "
-                                        "live; judging them from history", u, seen[u], upto)
-                            before = books[u].state
-                            catch_up(books[u], fetch(u), seen[u], upto, log)
-                            seen[u] = upto
-                            if books[u].state in TERMINAL and before not in TERMINAL:
-                                append_ledger(books[u], log)
-                        now = datetime.now()
-                        asked = due(books, seen, contracts, now)
-                        prices = poll(client, asked) if asked else {}
-                    absent = sorted(set(asked) - set(prices))
-                    if absent:
-                        log.warning("no price for %s on this poll", absent)
                 except Exception as e:
                     errored = True
                     log.warning("poll failed: %s: %s", type(e).__name__, e)
                 else:
-                    for u, b in books.items():
-                        if u not in prices:
-                            continue
-                        before = b.state
+                    b_now = boundary_at_or_before(now)
+                    if is_live(now):
+                        for u, (spot, _) in prices.items():
+                            if b_now > seen[u] and closes.get(u, (0, 0.0))[0] != b_now:
+                                closes[u] = (b_now, spot)
+
+                    def close_of(u: str) -> Optional[float]:
+                        return closes[u][1] if closes.get(u, (0, 0.0))[0] == b_now else None
+
+                    def is_behind(u: str) -> bool:
+                        return unseen_upto(seen[u], now, close_of(u) is not None) > seen[u]
+
+                    # Prices in hand first; then history, open trades first, a
+                    # batch at a time so the next quote poll is never far off.
+                    behind = sorted((u for u in prices if is_behind(u)),
+                                    key=lambda u: (books[u].state != OPEN, u not in INDEX_SPOT))
+                    backfilled = bool(behind)
+                    for u in [u for u in prices if u not in behind] + behind[:BACKFILL_BATCH]:
+                        b, before = books[u], books[u].state
                         seen[u] = advance(b, seen[u], now, *prices[u],
                                           can_enter=not halt["new_entries"],
-                                          fetch_bars=lambda u=u: fetch(u), log=log)
-                        if b.state != before:
-                            log.info("%s: %s -> %s %s", u, before, b.state, b.to_dict())
-                        if b.state in TERMINAL and before not in TERMINAL:
-                            append_ledger(b, log)
+                                          fetch_bars=lambda u=u: fetch(u), log=log,
+                                          close_px=close_of(u))
+                        note_change(b, before)
+                    watch_absent(asked, prices, now)
             if heartbeat.record_tick(n_ran=1 if asked and not halt["all"] else 0,
                                      n_errored=int(errored)):
                 status = "silent-fail"
@@ -646,6 +713,8 @@ def main(argv=None) -> int:
                         "done" if done else status, args.poll_seconds, halt)
             if done or datetime.now() >= hard_stop:
                 break
+            if backfilled:
+                continue                            # armed entries and the rest: fresh quotes now
             nxt_boundary = datetime.now().replace(second=2, microsecond=0)
             nxt_boundary += timedelta(minutes=5 - nxt_boundary.minute % 5)
             wait = min(args.poll_seconds, (nxt_boundary - datetime.now()).total_seconds())

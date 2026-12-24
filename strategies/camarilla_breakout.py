@@ -150,6 +150,14 @@ class BreakoutBook:
             return
         if hhmm < ENTRY_FIRST:
             return
+        # Judged at the close that would be the signal, not at the first quote:
+        # at 09:15:00 the LTP can still be the unadjusted previous close.
+        move = index_close / self.levels.c - 1
+        if abs(move) > MAX_OPEN_GAP:
+            self.state = SKIPPED
+            self.note = (f"{index_close:.1f} is {move:+.1%} from the previous close "
+                         f"{self.levels.c:.1f}: likely a corporate action, levels not valid")
+            return
         side = ("LONG" if index_close > self.levels.h4
                 else "SHORT" if index_close < self.levels.l4 else None)
         if side is None:
@@ -167,14 +175,7 @@ class BreakoutBook:
             self.note = why
 
     def on_price(self, hhmm: int, index_px: float, fut_px: float) -> None:
-        first = self.last_index is None
         self.last_hhmm, self.last_index, self.last_fut = hhmm, float(index_px), float(fut_px)
-        if first and self.state == WAITING and abs(index_px / self.levels.c - 1) > MAX_OPEN_GAP:
-            self.state = SKIPPED
-            self.note = (f"first price {index_px:.1f} is {index_px / self.levels.c - 1:+.1%} from "
-                         f"the previous close {self.levels.c:.1f}: likely a corporate action, "
-                         "levels not valid")
-            return
         if self.state == PENDING and self.max_entry_slip is not None:
             slip = self.entry_slip(index_px)
             if slip > self.max_entry_slip:
