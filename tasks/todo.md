@@ -1,3 +1,13 @@
+# NSE 2027 holidays — 2026-12-24
+
+- [x] Ten closed weekdays from circular NSE/FAOP/78112 (2026-12-22), read from
+      NSE's archive. Fri 2027-10-29 (Laxmi Pujan) is closed for the runners: the
+      Muhurat session is in the evening. Its bhavcopy must be fetched by hand.
+- [x] 2028-01-26 as a provisional entry, so the start gate passes to 2027-12-27.
+- [x] The live watchdog read holidays.csv from the wrong folder (review).
+- [ ] **By 2027-12-27:** add the full 2028 list from NSE's circular, or every
+      runner refuses to start on 2027-12-28.
+
 # Camarilla H4/L4 breakout — PAPER plan (2026-12-06) — APPROVED by owner 2026-12-06
 
 Owner request (2026-12-06): paper-trade the H4 breakout on NIFTY and BANKNIFTY,

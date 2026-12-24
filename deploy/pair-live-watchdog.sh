@@ -41,7 +41,10 @@ if (( 10#$now_ist < 10#$WINDOW_START || 10#$now_ist > 10#$WINDOW_END )); then ex
 
 # Holiday gate (weekends are the timer's job). holidays.csv col 1 = date.
 today_ist=$(TZ=Asia/Kolkata date +%F)
-if [[ -f "$PROJECT_DIR/holidays.csv" ]] && grep -q "^${today_ist}" "$PROJECT_DIR/holidays.csv"; then
+HOLIDAYS="$PROJECT_DIR/market_data/holidays.csv"
+if [[ ! -f "$HOLIDAYS" ]]; then
+    logger -t taleb-notify -p user.err "watchdog: $HOLIDAYS is missing; holidays will page"
+elif grep -q "^${today_ist}" "$HOLIDAYS"; then
     exit 0
 fi
 
