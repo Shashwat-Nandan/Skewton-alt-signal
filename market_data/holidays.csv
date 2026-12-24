@@ -39,7 +39,12 @@
 2027-04-19,Shri Mahavir Jayanti
 2027-05-17,Bakri Id
 2027-06-16,Muharram
+# The fetchers skip this date too: NSE does publish files for the Muhurat session,
+# so download that day's bhavcopy by hand if it is wanted.
 2027-10-29,Diwali Laxmi Pujan (evening Muhurat session only)
-# A Saturday, listed on purpose: every 2027 holiday after 29 Oct is on a weekend,
-# and the runners refuse to start without an entry 30 or more days ahead.
-2027-12-25,Christmas (Saturday)
+#
+# 2028: provisional, circular due late December 2027. Every 2027 holiday after 29
+# Oct is on a weekend and the runners refuse to start without an entry 30 or more
+# days ahead, so this fixed date carries them to 2027-12-27. Replace it with the
+# full 2028 list from the circular before 2027-12-28.
+2028-01-26,Republic Day
