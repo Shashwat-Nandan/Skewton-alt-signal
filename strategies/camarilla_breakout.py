@@ -45,6 +45,10 @@ OPEN = "OPEN"
 CLOSED = "CLOSED"
 NO_SIGNAL = "NO_SIGNAL"    # the entry window ended without a signal
 MISSED = "MISSED"          # a signal came while the book could not act on it
+SKIPPED = "SKIPPED"        # the book chose not to trade: entry too far, or bad levels
+# A move this large from the previous close is taken as a corporate action
+# (split, bonus, demerger): the previous session's levels no longer apply.
+MAX_OPEN_GAP = 0.08
 
 
 @dataclass(frozen=True)
@@ -96,6 +100,9 @@ class BreakoutBook:
     exit_fut: Optional[float] = None
     exit_reason: Optional[str] = None
     note: str = ""
+    # Furthest an entry may be beyond H4/L4, as a fraction of the level. None = no
+    # limit, as backtested.
+    max_entry_slip: Optional[float] = None
     last_index: Optional[float] = None
     last_fut: Optional[float] = None
     last_hhmm: Optional[int] = None
@@ -124,6 +131,16 @@ class BreakoutBook:
             return None
         return self.levels.h5 if self.side == "LONG" else self.levels.l5
 
+    @property
+    def trigger(self) -> Optional[float]:
+        if self.side is None:
+            return None
+        return self.levels.h4 if self.side == "LONG" else self.levels.l4
+
+    def entry_slip(self, index_px: float) -> float:
+        """How far ``index_px`` is beyond the trigger, as a fraction of it."""
+        return self.sign * (index_px - self.trigger) / self.trigger
+
     # -- events ------------------------------------------------------------------
     def on_bar_close(self, hhmm: int, index_close: float, *, can_enter: bool = True) -> None:
         if self.state != WAITING:
@@ -150,7 +167,21 @@ class BreakoutBook:
             self.note = why
 
     def on_price(self, hhmm: int, index_px: float, fut_px: float) -> None:
+        first = self.last_index is None
         self.last_hhmm, self.last_index, self.last_fut = hhmm, float(index_px), float(fut_px)
+        if first and self.state == WAITING and abs(index_px / self.levels.c - 1) > MAX_OPEN_GAP:
+            self.state = SKIPPED
+            self.note = (f"first price {index_px:.1f} is {index_px / self.levels.c - 1:+.1%} from "
+                         f"the previous close {self.levels.c:.1f}: likely a corporate action, "
+                         "levels not valid")
+            return
+        if self.state == PENDING and self.max_entry_slip is not None:
+            slip = self.entry_slip(index_px)
+            if slip > self.max_entry_slip:
+                self.state = SKIPPED
+                self.note = (f"not entered: {slip:.2%} beyond the trigger, limit "
+                             f"{self.max_entry_slip:.2%}")
+                return
         if self.state == PENDING:
             self.state = OPEN
             self.entry_hhmm, self.entry_index, self.entry_fut = hhmm, float(index_px), float(fut_px)

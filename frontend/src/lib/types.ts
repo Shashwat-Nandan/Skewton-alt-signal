@@ -955,6 +955,7 @@ export type CamarillaGate = {
   trades: number;
   wins: number;
   missed: number;
+  skipped: number;
   net_inr: number;
   net_inr_stressed: number;
   min_trades: number;
@@ -975,7 +976,9 @@ export type CamarillaResponse = {
   } | null;
   state_error: string | null;
   history: CamarillaBook[];
+  history_total: number;
   gates: CamarillaGate[];
+  totals: CamarillaGate[];
   cumulative: { day: string; underlying: string; net_inr: number; cumulative_inr: number }[];
   silent_fail: boolean;
   ledger_skipped_lines: number;

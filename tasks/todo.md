@@ -7,6 +7,31 @@
 - [x] The live watchdog read holidays.csv from the wrong folder (review).
 - [ ] **By 2027-12-27:** add the full 2028 list from NSE's circular, or every
       runner refuses to start on 2027-12-28.
+# Camarilla paper: BANKNIFTY entry limit, NIFTY 50 stocks — 2026-12-24
+
+Owner request: BANKNIFTY entry slippage limited to 0.2% (BANKNIFTY only), and
+extend the paper book to the NIFTY 50 F&O stocks.
+
+Record when asked (2026-12-07 -> 12-23): NIFTY 7 trades +Rs 6,622; BANKNIFTY 8
+trades -Rs 2,343. Far too few to judge; the gate (40 per underlying) stands.
+
+## Choices
+- "0.2% slippage" = the furthest an entry may be beyond H4/L4. Beyond it the
+  signal is SKIPPED for the day (no resting order). Not the cost model, which
+  charges 0.02% a side: 0.2% there would be a rise, not a cut. On the record so
+  far it would have skipped one trade, 12-21 (0.41% beyond, a +Rs 3,469 winner).
+- Universe = market_data/nifty50_weights.csv (NSE, 2026-10-01), not
+  core.screen_pairs.NIFTY_50, which differs by 7 names each way.
+- Quota shared with the live pair runner: all names at 5-minute closes only.
+- Stocks have no backtest at all here. Gate unchanged, per underlying; totals
+  are shown without a verdict. With 50 names many can pass by luck.
+
+## Steps
+- [x] 1. Entry limit; corporate-action guard (first price > 8% from C).
+- [x] 2. NIFTY50 group, tiered polling, a missing price no longer stops the rest.
+- [x] 3. Sit-out days in the ledger (2026-12-09 NIFTY left no trace).
+- [x] 4. Page and API for 52 names; units and VPS_DEPLOYMENT §3.6.
+- [ ] 5. Dry run with 52 names after the market closes; deploy.
 
 # Camarilla H4/L4 breakout — PAPER plan (2026-12-06) — APPROVED by owner 2026-12-06
 

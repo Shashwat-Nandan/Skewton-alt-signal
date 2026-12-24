@@ -36,8 +36,8 @@ Both are driven by `systemd` timers. Cron is **not** used — the units in `depl
 | `kalman-pairs-paper.service`  | Type=simple, ~6 hours         | Runs `runners/run_paper_kalman_pairs.py` — Kalman time-varying-γ pairs, paper-only, A/B vs static (§3.4) |
 | `dispersion-paper.timer`      | Mon–Fri 14:55 IST + jitter    | Fires `dispersion-paper.service` (no login — consumer-key quotes only)               |
 | `dispersion-paper.service`    | Type=simple, ~25 min          | Runs `runners/run_paper_dispersion.py` — two Nifty dispersion paper books, acts 15:00–15:20 IST only |
-| `camarilla-paper.timer`       | Mon–Fri 09:13 IST             | Fires `camarilla-paper.service` (no login — cached session, consumer-key quotes)     |
-| `camarilla-paper.service`     | Type=simple, ~6 hours         | Runs `runners/run_paper_camarilla.py` — Camarilla H4/L4 breakout on NIFTY/BANKNIFTY futures, paper only (§3.6) |
+| `camarilla-paper.timer`       | Mon–Fri 09:05 IST             | Fires `camarilla-paper.service` (no login — cached session, consumer-key quotes)     |
+| `camarilla-paper.service`     | Type=simple, ~6 hours         | Runs `runners/run_paper_camarilla.py` — Camarilla H4/L4 breakout on NIFTY/BANKNIFTY and NIFTY 50 stock futures, paper only (§3.6) |
 | `pair-verify.timer`           | Mon–Fri 16:00 IST + jitter    | Fires `pair-verify.service`                                                          |
 | `pair-verify.service`         | Oneshot, ~5 min               | Runs `scripts/verify_pair_paper.py` — diffs today's pair paper P&L against a trailing-60d backtest |
 | `screen-pairs.timer`          | Mon–Fri 19:00 IST + jitter    | Fires `screen-pairs.service` (refreshes `data_cache/pair_candidates.csv`)            |
@@ -473,7 +473,7 @@ journalctl -u dispersion-paper.service -f
 
 Owner rules (2026-12-06): a 5-minute index close above H4 buys 1 lot of the front-month future, below L4 sells; stop H3/L3, target H5/L5, flat 15:20, one trade a day per underlying. **Paper only** — the strategy failed its backtest (research PR #34), `BreakoutBook` raises for any mode but paper, and the runner accepts only `--mode paper`. It quotes with the cached Kotak session and **never logs in**.
 
-The timer fires **Mon–Fri 09:13 IST** (after the 09:11/09:12 runners refresh the cached session). The runner reads the previous session's 5-minute history for the levels, polls one batched quote (index + future of each underlying) every 15 s and just after each 5-minute boundary, and exits once every book is finished (by 15:20, or at the 14:35 boundary when no signal came).
+The timer fires **Mon–Fri 09:05 IST**: levels for 52 names take about a minute of history calls, finished before the 09:11/09:12 pair runners start on the same quota. Just after each 5-minute boundary the runner quotes every unfinished underlying (3 requests); between boundaries, every 15 s, only the indexes and open trades (1 request). It exits once every book is finished (by 15:20, or at the 14:35 boundary when no signal came).
 
 ```bash
 sudo cp deploy/camarilla-paper.service /etc/systemd/system/
@@ -481,7 +481,7 @@ sudo cp deploy/camarilla-paper.timer   /etc/systemd/system/
 # …then apply the host path/User substitution to the installed .service (§3.3)…
 sudo systemctl daemon-reload
 sudo systemctl enable --now camarilla-paper.timer
-systemctl list-timers camarilla-paper.timer   # next fire: next weekday 09:13 IST
+systemctl list-timers camarilla-paper.timer   # next fire: next weekday 09:05 IST
 ```
 
 **Smoke-test first (no orders, no login; writes only `data_cache/camarilla_paper_state.dryrun.json`, never the live state file):**
@@ -500,7 +500,9 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --forc
 
 **Dashboard:** restart `dashboard-backend.service` for `/api/camarilla-paper`, and rebuild/redeploy `frontend/dist` for the "Camarilla (paper)" tab (§10).
 
-**Adding stocks later:** `--underlyings NIFTY,BANKNIFTY,RELIANCE,...` (NSE symbols). Each adds 2 quote keys; Kotak takes 40 a request, so 50 stocks is 3 requests a poll — raise `--poll-seconds` to keep the shared quote quota low.
+**Universe:** `NIFTY50` in `--underlyings` stands for the constituents in `market_data/nifty50_weights.csv`; refresh that file at an index reconstitution (`python -m market_data.fetch_index_weights`). A name without levels sits out and gets a `NO_LEVELS` ledger row. A first price more than 8% from the previous close is taken as a corporate action and not traded.
+
+**Entry limit:** BANKNIFTY is not entered more than 0.2% beyond H4/L4 (`MAX_ENTRY_SLIP`, owner 2026-12-24); the signal is recorded as SKIPPED. No other name has a limit.
 
 ```bash
 journalctl -u camarilla-paper.service -f

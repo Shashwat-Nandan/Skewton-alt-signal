@@ -127,7 +127,8 @@ class _Quotes:
     def __init__(self, prices):
         self.prices = prices
 
-    def quote(self, keys):
+    def quote(self, keys, *, omit_missing=False):
+        assert omit_missing          # else Kotak fails the whole batch
         return {k: {"last_price": self.prices[k]} for k in keys if k in self.prices}
 
 
@@ -141,10 +142,15 @@ def test_poll_returns_both_prices_per_underlying():
     assert rp.poll(q, CONTRACTS) == {"NIFTY": (1.0, 2.0), "BANKNIFTY": (3.0, 4.0)}
 
 
-def test_one_missing_price_fails_the_whole_poll():
+def test_one_missing_price_leaves_that_name_out_and_keeps_the_rest():
+    """With 50 stocks one untraded contract must not stall every open trade."""
     q = _Quotes({"NSE:NIFTY 50": 1.0, "NFO:NIFTY26DECFUT": 2.0, "NSE:NIFTY BANK": 3.0})
-    with pytest.raises(RuntimeError, match="BANKNIFTY26DECFUT"):
-        rp.poll(q, CONTRACTS)
+    assert rp.poll(q, CONTRACTS) == {"NIFTY": (1.0, 2.0)}
+
+
+def test_no_price_at_all_is_a_failed_poll():
+    with pytest.raises(RuntimeError, match="no LTP"):
+        rp.poll(_Quotes({}), CONTRACTS)
 
 
 def test_the_ledger_records_a_finished_book_once(tmp_path, monkeypatch):
@@ -345,3 +351,162 @@ def test_a_missing_15_20_bar_flattens_at_the_next_close_and_says_so():
     rp.replay(b, _bars(TODAY, {1520: (24200, 24205, 24185, 24190)}, fill=24200.0,
                        drop={1515}), 1400, 1530)
     assert b.exit_reason == "TIME" and b.exit_hhmm == 1525 and "1520 bar is missing" in b.note
+
+
+# --- BANKNIFTY entry limit and the NIFTY 50 stocks (2026-12-24) -------------------
+
+def test_only_banknifty_has_an_entry_limit_and_it_is_0_2_percent():
+    assert rp.MAX_ENTRY_SLIP == {"BANKNIFTY": 0.002}
+
+
+def test_nifty50_expands_to_the_official_constituents_once_each():
+    got = rp.expand_underlyings("NIFTY,BANKNIFTY,RELIANCE,NIFTY50")
+    assert got[:3] == ["NIFTY", "BANKNIFTY", "RELIANCE"]
+    assert len(got) == 52 and len(set(got)) == 52
+
+
+def _named(u, state=cb.WAITING):
+    b = cb.BreakoutBook(u, TODAY.isoformat(), LV, lot=1)
+    b.state = state
+    return b
+
+
+def test_waiting_stocks_are_quoted_at_boundaries_only():
+    """Everything at the close; between closes only what can act on a price.
+    52 names every 15 s would eat the quota the live pair runner shares."""
+    books = {"NIFTY": _named("NIFTY"), "TCS": _named("TCS"), "INFY": _named("INFY", cb.OPEN),
+             "SBIN": _named("SBIN", cb.CLOSED)}
+    c = {u: {"u": u} for u in books}
+    seen = dict.fromkeys(books, 1000)
+    assert set(rp.due(books, seen, c, _at(1005))) == {"NIFTY", "TCS", "INFY"}
+    seen = dict.fromkeys(books, 1005)
+    assert set(rp.due(books, seen, c, _at(1006))) == {"NIFTY", "INFY"}
+    seen["TCS"] = 1000           # its boundary quote failed: ask again
+    assert "TCS" in rp.due(books, seen, c, _at(1005, 40))
+
+
+def test_a_day_without_levels_is_in_the_ledger(tmp_path, monkeypatch):
+    """2026-12-09: NIFTY sat out and left no trace."""
+    monkeypatch.setattr(rp, "LEDGER_PATH", tmp_path / "l.jsonl")
+    rp.append_sat_out("NIFTY", TODAY, "no 15:25 bar", LOG)
+    rp.append_sat_out("NIFTY", TODAY, "no 15:25 bar", LOG)
+    rows = [json.loads(x) for x in (tmp_path / "l.jsonl").read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["state"] == "NO_LEVELS" and rows[0]["note"] == "no 15:25 bar"
+
+
+class _Session:
+    """A fake broker and clock for one whole session. ``path(u, hhmm)`` is the
+    spot price; the future is spot + 10. Quotes fail inside ``outage``."""
+
+    def __init__(self, path, outage=(0, 0)):
+        self.path, self.outage = path, outage
+        self.t = rp.datetime(2026, 12, 7, 9, 5)
+        self.names = ["NIFTY", "BANKNIFTY", "TCS"]
+        self.requests = []
+
+    def sleep(self, seconds):
+        self.t += rp.timedelta(seconds=seconds)
+
+    def instruments(self, seg):
+        spot = {u: rp.INDEX_SPOT.get(u, u) for u in self.names}
+        if seg == "NSE":
+            return [{"tradingsymbol": spot[u], "instrument_token": k}
+                    for k, u in enumerate(self.names)]
+        return [{"name": u, "instrument_type": "FUT", "expiry": date(2026, 12, 29),
+                 "tradingsymbol": f"{u}FUT", "lot_size": 10} for u in self.names]
+
+    def quote(self, keys, *, omit_missing=False):
+        now = rp.hhmm_of(self.t)
+        if self.outage[0] <= now < self.outage[1]:
+            raise RuntimeError("Kotak down")
+        self.requests.append((now, len(keys)))
+        out = {}
+        for u in self.names:
+            px = self.path(u, now)
+            out[f"NSE:{rp.INDEX_SPOT.get(u, u)}"] = {"last_price": px}
+            out[f"NFO:{u}FUT"] = {"last_price": px + 10}
+        return {k: out[k] for k in keys}
+
+    def historical_data(self, token, frm, to, interval):
+        rows = []
+        for d in (PREV, TODAY):
+            for b in _bars(d, {1000: (24100, 24200, 24100, 24100),
+                               1100: (24100, 24100, 24000, 24100)} if d == PREV else {}
+                           ).itertuples():
+                if d == TODAY:
+                    if b.hhmm > rp.hhmm_of(self.t):
+                        continue
+                    px = self.path(self.names[token], b.hhmm)
+                    o = h = l = c = px
+                else:
+                    o, h, l, c = b.open, b.high, b.low, b.close
+                rows.append({"date": f"{d}T{b.start // 100:02d}:{b.start % 100:02d}:00+05:30",
+                             "open": o, "high": h, "low": l, "close": c})
+        return rows
+
+
+def _play(monkeypatch, tmp_path, session):
+    class Clock(rp.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            t = session.t
+            return cls(t.year, t.month, t.day, t.hour, t.minute, t.second, t.microsecond)
+
+    from types import SimpleNamespace
+
+    import core.broker as broker
+    import core.broker_throttle as throttle
+    for name in ("STATE_PATH", "LEDGER_PATH", "LOCK_PATH", "DRYRUN_PATH", "SILENT_FAIL_FLAG",
+                 "HALT_NEW_SCOPED", "HALT_ALL_PATH", "HALT_NEW_ENTRIES_PATH"):
+        monkeypatch.setattr(rp, name, tmp_path / name.lower())
+    monkeypatch.setattr(rp, "LOG_DIR", tmp_path)
+    for name in ("assert_timezone_ist", "assert_disk_space_ok", "install_signal_handlers"):
+        monkeypatch.setattr(rp, name, lambda *a: None)
+    monkeypatch.setattr(rp, "require_trading_day", lambda *a, **k: True)
+    monkeypatch.setattr(rp, "load_holidays", lambda p: set())
+    monkeypatch.setattr(rp, "setup_logging", lambda today: LOG)
+    monkeypatch.setattr(rp, "datetime", Clock)
+    monkeypatch.setattr(rp, "time", SimpleNamespace(sleep=session.sleep))
+    monkeypatch.setattr(rp, "sleep_until", lambda t, log: setattr(session, "t", t))
+    monkeypatch.setattr(broker, "get_market_client", lambda *a, **k: session)
+    monkeypatch.setattr(throttle, "throttle_broker", lambda client, limiter: client)
+    rc = rp.main(["--underlyings", "NIFTY,BANKNIFTY,TCS"])
+    rows = [json.loads(x) for x in rp.LEDGER_PATH.read_text().splitlines()]
+    return rc, {r["underlying"]: r for r in rows}, len(rows)
+
+
+def test_a_whole_session_applies_the_limit_to_banknifty_only(monkeypatch, tmp_path):
+    """Both break out 0.4% beyond H4 at 10:00: BANKNIFTY is skipped, TCS is
+    entered as backtested and rides to 15:20. NIFTY never signals."""
+    def path(u, hhmm):
+        return LV.c if u == "NIFTY" or hhmm < 1000 else 24210.0 * 1.0035
+
+    s = _Session(path)
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and n == 3
+    assert books["BANKNIFTY"]["state"] == "SKIPPED" and "limit 0.20%" in books["BANKNIFTY"]["note"]
+    assert books["TCS"]["state"] == "CLOSED" and books["TCS"]["entry_hhmm"] == 1000
+    assert books["TCS"]["exit_reason"] == "TIME" and books["TCS"]["exit_hhmm"] == 1520
+    assert books["NIFTY"]["state"] == "NO_SIGNAL"
+
+
+def test_a_quote_outage_books_the_stop_once_from_history(monkeypatch, tmp_path):
+    """Quotes fail 11:00-11:04 while TCS is open, and it is through its stop only
+    at 11:00. The exit comes from history; the names still waiting carry on."""
+    def path(u, hhmm):
+        if u != "TCS" or hhmm < 1000:
+            return LV.c
+        return 24100.0 if hhmm == 1100 else 24215.0
+
+    s = _Session(path, outage=(1100, 1104))
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and n == 3
+    assert books["TCS"]["exit_reason"] == "STOP" and "reconstructed" in books["TCS"]["note"]
+    assert books["NIFTY"]["state"] == books["BANKNIFTY"]["state"] == "NO_SIGNAL"
+
+
+def test_between_closes_a_waiting_stock_costs_no_quotes(monkeypatch, tmp_path):
+    s = _Session(lambda u, hhmm: LV.c)
+    _play(monkeypatch, tmp_path, s)
+    off_boundary = [n for t, n in s.requests if t % 5]
+    assert off_boundary and set(off_boundary) == {4}            # the two indexes only

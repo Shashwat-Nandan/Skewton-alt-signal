@@ -200,3 +200,38 @@ def test_parity_fails_when_the_entry_fills_on_the_signal_bar(monkeypatch):
 
 def test_date_is_iso():
     assert date.fromisoformat(_book().day)
+
+
+# --- entry limit (owner, 2026-12-24: BANKNIFTY, 0.2%) and corporate actions -------
+
+@pytest.mark.parametrize("side,px,state", [
+    ("LONG", 1.0019, cb.OPEN), ("LONG", 1.0021, cb.SKIPPED),
+    ("SHORT", 0.9981, cb.OPEN), ("SHORT", 0.9979, cb.SKIPPED)])
+def test_an_entry_beyond_the_limit_is_skipped(side, px, state):
+    b = _book(max_entry_slip=0.002)
+    price = (LV.h4 if side == "LONG" else LV.l4) * px
+    b.on_bar_close(1000, price)
+    b.on_price(1000, price, price + 100)
+    assert b.side == side and b.state == state
+    if state == cb.SKIPPED:
+        assert b.entry_fut is None and "limit 0.20%" in b.note
+        b.on_bar_close(1100, price)
+        b.on_price(1100, LV.c, LV.c)
+        assert b.state == cb.SKIPPED            # one signal a day, taken or not
+
+
+def test_without_a_limit_any_distance_is_entered_as_backtested():
+    b = _book()
+    b.on_bar_close(1000, LV.h4 * 1.004)
+    b.on_price(1000, LV.h4 * 1.004, LV.h4 * 1.008)
+    assert b.entry_fut is not None
+
+
+def test_a_split_is_not_traded_as_a_breakdown():
+    """A 1:1 bonus halves the price: far below L4, and no trade at all."""
+    b = _book()
+    b.on_price(915, LV.c / 2, LV.c / 2)
+    assert b.state == cb.SKIPPED and "corporate action" in b.note
+    normal = _book()
+    normal.on_price(915, LV.c * 1.05, LV.c * 1.05)
+    assert normal.state == cb.WAITING

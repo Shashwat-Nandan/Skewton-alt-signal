@@ -45,6 +45,8 @@ const STATE_TEXT: Record<string, string> = {
   CLOSED: "Closed",
   NO_SIGNAL: "No signal today",
   MISSED: "Signal missed",
+  SKIPPED: "Not entered",
+  NO_LEVELS: "Sat out",
 };
 
 function StateBadge({ book }: { book: CamarillaBook }) {
@@ -77,7 +79,7 @@ function LevelLadder({ book }: { book: CamarillaBook }) {
     { label: "L5", value: lv.l5, role: "short target" },
   ];
   if (book.last_index != null) {
-    rows.push({ label: "LTP", value: book.last_index, role: `index ${hhmm(book.last_hhmm)}`,
+    rows.push({ label: "LTP", value: book.last_index, role: `spot ${hhmm(book.last_hhmm)}`,
       live: true });
     rows.sort((a, b) => b.value - a.value);
   }
@@ -179,7 +181,7 @@ function SignalTicket({ book }: { book: CamarillaBook }) {
         5-min close {formatNum(book.signal_close, 1)}{" "}
         {book.side === "LONG" ? `> H4 ${formatNum(lv.h4, 1)}` : `< L4 ${formatNum(lv.l4, 1)}`}
       </div>
-      {book.state === "MISSED" && (
+      {(book.state === "MISSED" || book.state === "SKIPPED") && (
         <div className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-sm">
           Not traded: {book.note || "the runner could not act on it"}.
         </div>
@@ -189,17 +191,17 @@ function SignalTicket({ book }: { book: CamarillaBook }) {
           <Field label={`Entry ${hhmm(book.entry_hhmm)}`}>
             {formatNum(book.entry_fut, 1)} fut
             <div className="text-xs text-muted-foreground">
-              index {formatNum(book.entry_index, 1)}
+              spot {formatNum(book.entry_index, 1)}
             </div>
           </Field>
           <Field label={`Stop (${book.side === "LONG" ? "H3" : "L3"})`}>
-            <span className="text-rose-600">{formatNum(book.stop, 1)}</span> index
+            <span className="text-rose-600">{formatNum(book.stop, 1)}</span> spot
             <div className="text-xs text-muted-foreground">
               ≈ {formatNum(book.stop_fut, 1)} fut
             </div>
           </Field>
           <Field label={`Target (${book.side === "LONG" ? "H5" : "L5"})`}>
-            <span className="text-emerald-600">{formatNum(book.target, 1)}</span> index
+            <span className="text-emerald-600">{formatNum(book.target, 1)}</span> spot
             <div className="text-xs text-muted-foreground">
               ≈ {formatNum(book.target_fut, 1)} fut
             </div>
@@ -227,7 +229,7 @@ function SignalTicket({ book }: { book: CamarillaBook }) {
           </Field>
         </div>
       )}
-      {book.note && book.state !== "MISSED" && (
+      {book.note && book.state !== "MISSED" && book.state !== "SKIPPED" && (
         <p className="text-xs text-muted-foreground">{book.note}</p>
       )}
     </div>
@@ -256,37 +258,104 @@ function BookCard({ book }: { book: CamarillaBook }) {
   );
 }
 
-function GateCard({ gate }: { gate: CamarillaGate }) {
-  const pct = Math.min(100, (gate.trades / gate.min_trades) * 100);
+/** Distance to the nearer trigger, as a fraction of price; negative = beyond it. */
+function toTrigger(b: CamarillaBook): number {
+  if (b.last_index == null) return Number.POSITIVE_INFINITY;
+  return Math.min(b.levels.h4 - b.last_index, b.last_index - b.levels.l4) / b.last_index;
+}
+
+function StockTable({ books }: { books: CamarillaBook[] }) {
+  const rank = (b: CamarillaBook) => (b.state === "WAITING" ? 0 : b.state === "NO_SIGNAL" ? 2 : 1);
+  const rows = [...books].sort((a, b) => rank(a) - rank(b) || toTrigger(a) - toTrigger(b));
   return (
-    <Card>
-      <CardContent className="space-y-2 pt-5 text-sm">
-        <div className="flex items-center justify-between">
-          <span className="font-semibold">{gate.underlying}</span>
-          <Badge variant={gate.verdict === "PASS" ? "success"
-            : gate.verdict === "FAIL" ? "destructive" : "outline"}>
-            {gate.verdict}
-          </Badge>
-        </div>
-        <div>
-          <div className="flex justify-between text-xs text-muted-foreground">
-            <span>{gate.trades} of {gate.min_trades} trades</span>
-            <span>{gate.wins} wins · {gate.missed} missed</span>
-          </div>
-          <div className="mt-1 h-1.5 rounded bg-muted">
-            <div className="h-1.5 rounded bg-primary" style={{ width: `${pct}%` }} />
-          </div>
-        </div>
-        <div className="flex justify-between">
-          <span className="text-muted-foreground">Net after costs</span>
-          <span className={pnlClass(gate.net_inr)}>{formatINR(gate.net_inr)}</span>
-        </div>
-        <div className="flex justify-between">
-          <span className="text-muted-foreground">At 1.5× costs</span>
-          <span className={pnlClass(gate.net_inr_stressed)}>{formatINR(gate.net_inr_stressed)}</span>
-        </div>
-      </CardContent>
-    </Card>
+    <div className="overflow-x-auto rounded-md border border-border">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Stock</TableHead>
+            <TableHead className="text-right">Last price</TableHead>
+            <TableHead className="text-right">To trigger</TableHead>
+            <TableHead className="text-right">Buy above · stop · target</TableHead>
+            <TableHead className="text-right">Sell below · stop · target</TableHead>
+            <TableHead>Status</TableHead>
+            <TableHead className="text-right">Net</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((b) => (
+            <TableRow key={b.id}>
+              <TableCell className="whitespace-nowrap">
+                {b.underlying} <span className="text-xs text-muted-foreground">lot {b.lot}</span>
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right tabular-nums">
+                {formatNum(b.last_index, 1)}
+                <span className="text-xs text-muted-foreground"> {hhmm(b.last_hhmm)}</span>
+              </TableCell>
+              <TableCell className="text-right tabular-nums">
+                {b.state === "WAITING" && b.last_index != null
+                  ? `${formatNum(toTrigger(b) * 100, 2)}%` : "—"}
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right tabular-nums">
+                {formatNum(b.levels.h4, 1)} · {formatNum(b.levels.h3, 1)} · {formatNum(b.levels.h5, 1)}
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right tabular-nums">
+                {formatNum(b.levels.l4, 1)} · {formatNum(b.levels.l3, 1)} · {formatNum(b.levels.l5, 1)}
+              </TableCell>
+              <TableCell className="whitespace-nowrap"><StateBadge book={b} /></TableCell>
+              <TableCell className={cn("whitespace-nowrap text-right", pnlClass(b.net_inr))}>
+                {formatINR(b.net_inr)}
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
+function GateTable({ gates, totals }: { gates: CamarillaGate[]; totals: CamarillaGate[] }) {
+  const row = (g: CamarillaGate, total: boolean) => (
+    <TableRow key={g.underlying} className={cn(total && "bg-muted/40 font-medium")}>
+      <TableCell>{g.underlying}</TableCell>
+      <TableCell className="text-right tabular-nums">
+        {total ? g.trades : `${g.trades} / ${g.min_trades}`}
+      </TableCell>
+      <TableCell className="text-right tabular-nums">{g.wins}</TableCell>
+      <TableCell className="text-right tabular-nums">{g.missed} / {g.skipped}</TableCell>
+      <TableCell className={cn("whitespace-nowrap text-right", pnlClass(g.net_inr))}>
+        {formatINR(g.net_inr)}
+      </TableCell>
+      <TableCell className={cn("whitespace-nowrap text-right", pnlClass(g.net_inr_stressed))}>
+        {formatINR(g.net_inr_stressed)}
+      </TableCell>
+      <TableCell>
+        {g.verdict && (
+          <Badge variant={g.verdict === "PASS" ? "success"
+            : g.verdict === "FAIL" ? "destructive" : "outline"}>{g.verdict}</Badge>
+        )}
+      </TableCell>
+    </TableRow>
+  );
+  return (
+    <div className="max-h-[32rem] overflow-auto rounded-md border border-border">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Underlying</TableHead>
+            <TableHead className="text-right">Trades</TableHead>
+            <TableHead className="text-right">Wins</TableHead>
+            <TableHead className="text-right">Missed / skipped</TableHead>
+            <TableHead className="text-right">Net after costs</TableHead>
+            <TableHead className="text-right">At 1.5× costs</TableHead>
+            <TableHead>Gate</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {totals.map((g) => row(g, true))}
+          {gates.map((g) => row(g, false))}
+        </TableBody>
+      </Table>
+    </div>
   );
 }
 
@@ -346,6 +415,10 @@ export function CamarillaPage() {
   const today = data.today;
   const todayIds = new Set((today?.books ?? []).map((b) => b.id));
   const history = data.history.filter((b) => !todayIds.has(b.id) || b.state !== "WAITING");
+  const isIndex = (b: CamarillaBook) => b.underlying === "NIFTY" || b.underlying === "BANKNIFTY";
+  const inTrade = (b: CamarillaBook) => b.state === "OPEN" || b.state === "PENDING";
+  const cards = (today?.books ?? []).filter((b) => isIndex(b) || inTrade(b));
+  const stocks = (today?.books ?? []).filter((b) => !isIndex(b) && !inTrade(b));
 
   return (
     <div className="space-y-6">
@@ -354,7 +427,8 @@ export function CamarillaPage() {
           <h1 className="text-xl font-semibold">Camarilla H4/L4 Breakout — paper</h1>
           <p className="text-sm text-muted-foreground">
             5-minute close beyond H4/L4 → 1 lot front-month future · stop H3/L3 · target
-            H5/L5 · flat 15:20 · one trade a day per underlying
+            H5/L5 · flat 15:20 · one trade a day per underlying · BANKNIFTY not entered more
+            than 0.2% beyond the trigger
           </p>
         </div>
         {today && (
@@ -381,17 +455,28 @@ export function CamarillaPage() {
         </h2>
         {today && !today.is_today && (
           <p className="text-sm text-muted-foreground">
-            The runner has not written today's book yet (it starts at 09:13 IST on trading
+            The runner has not written today's book yet (it starts at 09:05 IST on trading
             days). If it is past 09:15 on a trading day, check the camarilla-paper unit.
           </p>
         )}
         {today?.books.length ? (
           <div className="grid grid-cols-1 gap-4">
-            {today.books.map((b) => <BookCard key={b.id} book={b} />)}
+            {cards.map((b) => <BookCard key={b.id} book={b} />)}
+            {stocks.length > 0 && (
+              <div className="space-y-2">
+                <h3 className="text-sm font-medium">
+                  Stocks not in a trade ({stocks.length}), nearest to a trigger first
+                </h3>
+                <StockTable books={stocks} />
+                <p className="text-xs text-muted-foreground">
+                  A waiting stock is priced at each 5-minute close, when its signal is judged.
+                </p>
+              </div>
+            )}
           </div>
         ) : (
           <p className="text-sm text-muted-foreground">
-            No book for today yet. The runner starts at 09:13 IST on trading days and writes
+            No book for today yet. The runner starts at 09:05 IST on trading days and writes
             the levels before the open.
           </p>
         )}
@@ -402,9 +487,13 @@ export function CamarillaPage() {
           Paper gate — 40 trades per underlying, net &gt; 0 after costs and at 1.5× costs
         </h2>
         {data.gates.length ? (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {data.gates.map((g) => <GateCard key={g.underlying} gate={g} />)}
-          </div>
+          <>
+            <GateTable gates={data.gates} totals={data.totals} />
+            <p className="text-xs text-muted-foreground">
+              With 50 stocks, many can pass by luck alone, even with no edge. Read the Stocks
+              total before any single name.
+            </p>
+          </>
         ) : (
           <p className="text-sm text-muted-foreground">No finished sessions yet.</p>
         )}
@@ -480,7 +569,7 @@ export function CamarillaPage() {
                   <TableCell className="text-right tabular-nums">
                     {b.exit_fut != null ? `${formatNum(b.exit_fut, 1)} (${hhmm(b.exit_hhmm)})` : "—"}
                   </TableCell>
-                  <TableCell>{b.exit_reason ?? (b.state === "MISSED" ? b.note : "—")}</TableCell>
+                  <TableCell>{b.exit_reason ?? (b.note || "—")}</TableCell>
                   <TableCell className={cn("whitespace-nowrap text-right", pnlClass(b.net_inr))}>
                     {formatINR(b.net_inr)}
                   </TableCell>
@@ -491,7 +580,9 @@ export function CamarillaPage() {
           </Table>
         </div>
         <p className="text-xs text-muted-foreground">
-          Stop and target are index levels (the rules read the index); the trade is the future,
+          {data.history_total > data.history.length
+            ? `Newest ${data.history.length} of ${data.history_total} rows. ` : ""}
+          Days without a signal are not listed. Stop and target are spot levels (the index, or the share price); the trade is the future,
           so its fills include the futures basis. Net is after brokerage, STT, charges and
           slippage.
         </p>
