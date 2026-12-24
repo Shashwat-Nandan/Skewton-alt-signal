@@ -31,6 +31,8 @@ LEDGER_NAME = "camarilla_paper_ledger.jsonl"
 SILENT_FAIL_NAME = "camarilla_paper_silent_fail.flag"
 GATE_MIN_TRADES = 40
 GATE_COST_STRESS = 1.5
+INDEXES = ("NIFTY", "BANKNIFTY")
+HISTORY_ROWS = 500          # newest first; the gates always read the whole ledger
 
 
 class Book(BaseModel):
@@ -73,10 +75,11 @@ class Gate(BaseModel):
     trades: int
     wins: int
     missed: int
+    skipped: int
     net_inr: float
     net_inr_stressed: float
     min_trades: int = GATE_MIN_TRADES
-    verdict: str            # COLLECTING / PASS / FAIL
+    verdict: str            # COLLECTING / PASS / FAIL; "" on a totals row (not a gate)
 
 
 class CumulativePoint(BaseModel):
@@ -101,8 +104,10 @@ class Today(BaseModel):
 class CamarillaResponse(BaseModel):
     today: Optional[Today] = None
     state_error: Optional[str] = None
-    history: List[Book]
+    history: List[Book]     # signals and sit-outs; quiet days are only counted
+    history_total: int
     gates: List[Gate]
+    totals: List[Gate]
     cumulative: List[CumulativePoint]
     silent_fail: bool
     ledger_skipped_lines: int
@@ -156,9 +161,10 @@ def gate(underlying: str, books: List[Book]) -> Gate:
         verdict = "COLLECTING"
     else:
         verdict = "PASS" if net > 0 and stressed > 0 else "FAIL"
-    return Gate(underlying=underlying, sessions=len({b.day for b in books}),
+    return Gate(underlying=underlying, sessions=len({b.day for b in books if b.state != "NO_LEVELS"}),
                 trades=len(traded), wins=sum(1 for b in traded if b.net_inr > 0),
                 missed=sum(1 for b in books if b.state == "MISSED"),
+                skipped=sum(1 for b in books if b.state == "SKIPPED"),
                 net_inr=net, net_inr_stressed=stressed, verdict=verdict)
 
 
@@ -167,8 +173,17 @@ def camarilla_paper() -> CamarillaResponse:
     today, err = _read_today(datetime.now())
     history, skipped = _read_ledger()
     closed = [b for b in history if b.state == "CLOSED"]
-    gates = [gate(u, [b for b in history if b.underlying == u])
-             for u in sorted({b.underlying for b in history})]
+    by_name: Dict[str, List[Book]] = {}
+    for b in history:
+        by_name.setdefault(b.underlying, []).append(b)
+    gates = [gate(u, by_name[u]) for u in sorted(by_name, key=lambda u: (u not in INDEXES, u))]
+    # Sums for reading only. The gate stays per underlying, as fixed on 2026-12-06.
+    totals = []
+    for label, want in (("Indexes", True), ("Stocks", False)):
+        rows = [b for b in history if (b.underlying in INDEXES) is want]
+        if rows:
+            totals.append(gate(label, rows).model_copy(update={"verdict": ""}))
+    signals = [b for b in history if b.state != "NO_SIGNAL"]
     cum, run = [], 0.0
     for b in sorted(closed, key=lambda b: (b.day, b.exit_hhmm or 0, b.underlying)):
         if b.net_inr is None:
@@ -176,6 +191,7 @@ def camarilla_paper() -> CamarillaResponse:
         run += b.net_inr
         cum.append(CumulativePoint(day=b.day, underlying=b.underlying, net_inr=b.net_inr,
                                    cumulative_inr=run))
-    return CamarillaResponse(today=today, state_error=err, history=history, gates=gates,
+    return CamarillaResponse(today=today, state_error=err, history=signals[:HISTORY_ROWS],
+                             history_total=len(signals), gates=gates, totals=totals,
                              cumulative=cum, silent_fail=(DATA_CACHE / SILENT_FAIL_NAME).exists(),
                              ledger_skipped_lines=skipped)

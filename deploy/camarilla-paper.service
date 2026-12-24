@@ -1,5 +1,5 @@
 [Unit]
-Description=Camarilla H4/L4 breakout PAPER runner — NIFTY, BANKNIFTY futures (paper only)
+Description=Camarilla H4/L4 breakout PAPER runner — NIFTY, BANKNIFTY and NIFTY 50 stock futures (paper only)
 Wants=network-online.target
 After=network-online.target
 OnFailure=notify-failure@%n.service
@@ -19,9 +19,9 @@ Environment=TZ=Asia/Kolkata
 EnvironmentFile=/opt/taleb-karpathy-kite/.env
 # PAPER ONLY: the strategy failed its backtest (research PR #34); the runner
 # accepts no other --mode and never logs in (cached Kotak session only).
-# Add stocks later with --underlyings NIFTY,BANKNIFTY,RELIANCE,... and raise
-# --poll-seconds with the key count (Kotak quotes 40 keys a request).
-ExecStart=/opt/taleb-karpathy-kite/.venv/bin/python -m runners.run_paper_camarilla --underlyings NIFTY,BANKNIFTY --poll-seconds 15
+# NIFTY50 = the constituents in market_data/nifty50_weights.csv. All names are
+# quoted at each 5-minute close, between closes only indexes and open trades.
+ExecStart=/opt/taleb-karpathy-kite/.venv/bin/python -m runners.run_paper_camarilla --underlyings NIFTY,BANKNIFTY,NIFTY50 --poll-seconds 15
 # -------------------------------
 Restart=on-failure
 RestartSec=30

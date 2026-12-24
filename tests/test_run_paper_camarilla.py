@@ -127,7 +127,8 @@ class _Quotes:
     def __init__(self, prices):
         self.prices = prices
 
-    def quote(self, keys):
+    def quote(self, keys, *, omit_missing=False):
+        assert omit_missing          # else Kotak fails the whole batch
         return {k: {"last_price": self.prices[k]} for k in keys if k in self.prices}
 
 
@@ -141,10 +142,15 @@ def test_poll_returns_both_prices_per_underlying():
     assert rp.poll(q, CONTRACTS) == {"NIFTY": (1.0, 2.0), "BANKNIFTY": (3.0, 4.0)}
 
 
-def test_one_missing_price_fails_the_whole_poll():
+def test_one_missing_price_leaves_that_name_out_and_keeps_the_rest():
+    """With 50 stocks one untraded contract must not stall every open trade."""
     q = _Quotes({"NSE:NIFTY 50": 1.0, "NFO:NIFTY26DECFUT": 2.0, "NSE:NIFTY BANK": 3.0})
-    with pytest.raises(RuntimeError, match="BANKNIFTY26DECFUT"):
-        rp.poll(q, CONTRACTS)
+    assert rp.poll(q, CONTRACTS) == {"NIFTY": (1.0, 2.0)}
+
+
+def test_no_price_at_all_is_a_failed_poll():
+    with pytest.raises(RuntimeError, match="no LTP"):
+        rp.poll(_Quotes({}), CONTRACTS)
 
 
 def test_the_ledger_records_a_finished_book_once(tmp_path, monkeypatch):
@@ -345,3 +351,298 @@ def test_a_missing_15_20_bar_flattens_at_the_next_close_and_says_so():
     rp.replay(b, _bars(TODAY, {1520: (24200, 24205, 24185, 24190)}, fill=24200.0,
                        drop={1515}), 1400, 1530)
     assert b.exit_reason == "TIME" and b.exit_hhmm == 1525 and "1520 bar is missing" in b.note
+
+
+# --- BANKNIFTY entry limit and the NIFTY 50 stocks (2026-12-24) -------------------
+
+def test_only_banknifty_has_an_entry_limit_and_it_is_0_2_percent():
+    assert rp.MAX_ENTRY_SLIP == {"BANKNIFTY": 0.002}
+
+
+def test_nifty50_expands_to_the_official_constituents_once_each():
+    got = rp.expand_underlyings("NIFTY,BANKNIFTY,RELIANCE,NIFTY50")
+    assert got[:3] == ["NIFTY", "BANKNIFTY", "RELIANCE"]
+    assert len(got) == 52 and len(set(got)) == 52
+
+
+def _named(u, state=cb.WAITING):
+    b = cb.BreakoutBook(u, TODAY.isoformat(), LV, lot=1)
+    b.state = state
+    return b
+
+
+def test_waiting_stocks_are_quoted_at_boundaries_only():
+    """Everything at the close; between closes only what can act on a price.
+    52 names every 15 s would eat the quota the live pair runner shares."""
+    books = {"NIFTY": _named("NIFTY"), "TCS": _named("TCS"), "INFY": _named("INFY", cb.OPEN),
+             "SBIN": _named("SBIN", cb.CLOSED)}
+    c = {u: {"u": u} for u in books}
+    seen = dict.fromkeys(books, 1000)
+    assert set(rp.due(books, seen, c, _at(1005))) == {"NIFTY", "TCS", "INFY"}
+    seen = dict.fromkeys(books, 1005)
+    assert set(rp.due(books, seen, c, _at(1006))) == {"NIFTY", "INFY"}
+    seen["TCS"] = 1000           # its boundary quote failed: ask again
+    assert "TCS" in rp.due(books, seen, c, _at(1005, 40))
+
+
+def test_a_day_without_levels_is_in_the_ledger(tmp_path, monkeypatch):
+    """2026-12-09: NIFTY sat out and left no trace."""
+    monkeypatch.setattr(rp, "LEDGER_PATH", tmp_path / "l.jsonl")
+    rp.append_sat_out("NIFTY", TODAY, "no 15:25 bar", LOG)
+    rp.append_sat_out("NIFTY", TODAY, "no 15:25 bar", LOG)
+    rows = [json.loads(x) for x in (tmp_path / "l.jsonl").read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["state"] == "NO_LEVELS" and rows[0]["note"] == "no 15:25 bar"
+
+
+class _Session:
+    """A fake broker and clock for one whole session. ``path(u, hhmm)`` is the
+    spot price; the future is spot + 10. Quotes fail inside ``outage``."""
+
+    def __init__(self, path, outage=(0, 0)):
+        self.path, self.outage = path, outage
+        self.t = rp.datetime(2026, 12, 7, 9, 5)
+        self.names = ["NIFTY", "BANKNIFTY", "TCS"]
+        self.requests = []
+        self.dead = set()             # keys the broker answers for without a price
+        self.history_s = 0.0          # how long one history call takes
+        self.history_fails = lambda name, t: False
+
+    def sleep(self, seconds):
+        self.t += rp.timedelta(seconds=seconds)
+
+    def instruments(self, seg):
+        spot = {u: rp.INDEX_SPOT.get(u, u) for u in self.names}
+        if seg == "NSE":
+            return [{"tradingsymbol": spot[u], "instrument_token": k}
+                    for k, u in enumerate(self.names)]
+        return [{"name": u, "instrument_type": "FUT", "expiry": date(2026, 12, 29),
+                 "tradingsymbol": f"{u}FUT", "lot_size": 10} for u in self.names]
+
+    def quote(self, keys, *, omit_missing=False):
+        now = rp.hhmm_of(self.t)
+        if self.outage[0] <= now < self.outage[1]:
+            raise RuntimeError("Kotak down")
+        self.requests.append((now, len(keys)))
+        out = {}
+        for u in self.names:
+            px = self.path(u, now)
+            out[f"NSE:{rp.INDEX_SPOT.get(u, u)}"] = {"last_price": px}
+            out[f"NFO:{u}FUT"] = {"last_price": px + 10}
+        return {k: out.get(k, {"last_price": self.path(k.split(":")[1].removesuffix("FUT"), now)})
+                for k in keys if k not in self.dead}
+
+    def historical_data(self, token, frm, to, interval):
+        self.sleep(self.history_s)
+        if self.history_fails(self.names[token], self.t):
+            from core.broker.errors import BrokerNetworkError
+            raise BrokerNetworkError("history timed out")
+        rows = []
+        for d in (PREV, TODAY):
+            for b in _bars(d, {1000: (24100, 24200, 24100, 24100),
+                               1100: (24100, 24100, 24000, 24100)} if d == PREV else {}
+                           ).itertuples():
+                if d == TODAY:
+                    if b.hhmm > rp.hhmm_of(self.t):
+                        continue
+                    px = self.path(self.names[token], b.hhmm)
+                    o = h = l = c = px
+                else:
+                    o, h, l, c = b.open, b.high, b.low, b.close
+                rows.append({"date": f"{d}T{b.start // 100:02d}:{b.start % 100:02d}:00+05:30",
+                             "open": o, "high": h, "low": l, "close": c})
+        return rows
+
+
+def _play(monkeypatch, tmp_path, session, pages=None):
+    class Clock(rp.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            t = session.t
+            return cls(t.year, t.month, t.day, t.hour, t.minute, t.second, t.microsecond)
+
+    from types import SimpleNamespace
+
+    import core.broker as broker
+    import core.broker_throttle as throttle
+    for name in ("STATE_PATH", "LEDGER_PATH", "LOCK_PATH", "DRYRUN_PATH", "SILENT_FAIL_FLAG",
+                 "HALT_NEW_SCOPED", "HALT_ALL_PATH", "HALT_NEW_ENTRIES_PATH"):
+        monkeypatch.setattr(rp, name, tmp_path / name.lower())
+    monkeypatch.setattr(rp, "LOG_DIR", tmp_path)
+    for name in ("assert_timezone_ist", "assert_disk_space_ok", "install_signal_handlers"):
+        monkeypatch.setattr(rp, name, lambda *a: None)
+    monkeypatch.setattr(rp, "require_trading_day", lambda *a, **k: True)
+    monkeypatch.setattr(rp, "load_holidays", lambda p: set())
+    monkeypatch.setattr(rp, "setup_logging", lambda today: LOG)
+    monkeypatch.setattr(rp, "datetime", Clock)
+    monkeypatch.setattr(rp, "time", SimpleNamespace(sleep=session.sleep))
+    monkeypatch.setattr(rp, "sleep_until", lambda t, log: setattr(session, "t", t))
+    monkeypatch.setattr(broker, "get_market_client", lambda *a, **k: session)
+    monkeypatch.setattr(throttle, "throttle_broker", lambda client, limiter: client)
+    monkeypatch.setattr(rp, "alert_operator",
+                        lambda log, text: (pages if pages is not None else []).append(text))
+    rc = rp.main(["--underlyings", ",".join(session.names)])
+    rows = [json.loads(x) for x in rp.LEDGER_PATH.read_text().splitlines()]
+    return rc, {r["underlying"]: r for r in rows}, len(rows)
+
+
+def test_a_whole_session_applies_the_limit_to_banknifty_only(monkeypatch, tmp_path):
+    """Both break out 0.4% beyond H4 at 10:00: BANKNIFTY is skipped, TCS is
+    entered as backtested and rides to 15:20. NIFTY never signals."""
+    def path(u, hhmm):
+        return LV.c if u == "NIFTY" or hhmm < 1000 else 24210.0 * 1.0035
+
+    s = _Session(path)
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and n == 3
+    assert books["BANKNIFTY"]["state"] == "SKIPPED" and "limit 0.20%" in books["BANKNIFTY"]["note"]
+    assert books["TCS"]["state"] == "CLOSED" and books["TCS"]["entry_hhmm"] == 1000
+    assert books["TCS"]["exit_reason"] == "TIME" and books["TCS"]["exit_hhmm"] == 1520
+    assert books["NIFTY"]["state"] == "NO_SIGNAL"
+
+
+def test_a_quote_outage_books_the_stop_once_from_history(monkeypatch, tmp_path):
+    """Quotes fail 11:00-11:04 while TCS is open, and it is through its stop only
+    at 11:00. The exit comes from history; the names still waiting carry on."""
+    def path(u, hhmm):
+        if u != "TCS" or hhmm < 1000:
+            return LV.c
+        return 24100.0 if hhmm == 1100 else 24215.0
+
+    s = _Session(path, outage=(1100, 1104))
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and n == 3
+    assert books["TCS"]["exit_reason"] == "STOP" and "reconstructed" in books["TCS"]["note"]
+    assert books["NIFTY"]["state"] == books["BANKNIFTY"]["state"] == "NO_SIGNAL"
+
+
+def test_between_closes_a_waiting_stock_costs_no_quotes(monkeypatch, tmp_path):
+    s = _Session(lambda u, hhmm: LV.c)
+    _play(monkeypatch, tmp_path, s)
+    off_boundary = [n for t, n in s.requests if t % 5]
+    assert off_boundary and set(off_boundary) == {4}            # the two indexes only
+
+
+# --- review of PR #38 (2026-12-24) -------------------------------------------------
+
+def test_a_stock_that_never_prints_is_flagged_not_an_outage(monkeypatch, tmp_path):
+    """Once every other book is done, only the dead name is asked for. That used
+    to count as an outage: exit 1, restart and a page every five minutes."""
+    s = _Session(lambda u, hhmm: LV.c)
+    s.dead = {"NFO:TCSFUT"}
+    pages = []
+    rc, books, n = _play(monkeypatch, tmp_path, s, pages)
+    assert rc == 0 and not rp.SILENT_FAIL_FLAG.exists()
+    assert books["TCS"]["state"] == "NO_SIGNAL" and n == 3   # settled from history at the close
+    problems = json.loads(rp.STATE_PATH.read_text())["problems"]
+    assert "no price from the broker since 09:15" in problems[0]["error"]
+    assert pages == []                                       # a waiting stock does not page
+
+
+def test_an_open_trade_without_a_price_pages_and_still_gets_its_stop(monkeypatch, tmp_path):
+    def path(u, hhmm):
+        if hhmm >= 1100:
+            s.dead = {"NFO:TCSFUT"}
+        if u != "TCS" or hhmm < 1000:
+            return LV.c
+        return 24215.0 if hhmm < 1200 else 24100.0           # through the stop at 12:00
+
+    s = _Session(path)
+    pages, booked = [], {}
+    real = rp.append_ledger
+    monkeypatch.setattr(rp, "append_ledger", lambda b, log: (
+        booked.setdefault(b.underlying, rp.hhmm_of(s.t)), real(b, log)))
+    rc, books, _ = _play(monkeypatch, tmp_path, s, pages)
+    assert rc == 0 and len(pages) == 1 and "TCS no price" in pages[0]
+    assert booked["TCS"] <= 1206             # a bar late, not at the end-of-day settlement
+    assert books["TCS"]["exit_reason"] == "STOP" and books["TCS"]["exit_hhmm"] == 1155
+    assert "reconstructed" in books["TCS"]["note"]
+
+
+def test_a_backfill_does_not_lose_the_close_quoted_live(monkeypatch, tmp_path):
+    """Quotes are down 10:59-11:05 and return 2 s after the 11:05 close, where 20 of
+    60 stocks break out. A second a history call is over the 60 s live window,
+    yet every breakout was quoted live and must be entered."""
+    stocks = [f"S{k:02d}" for k in range(60)]
+
+    def path(u, hhmm):
+        return 24215.0 if u in stocks[40:] and hhmm >= 1105 else LV.c
+
+    s = _Session(path, outage=(1059, 1105))
+    s.names = ["NIFTY", "BANKNIFTY", *stocks]
+    monkeypatch.setattr(rp, "SILENT_FAIL_POLLS", 1000)       # this is about the backfill
+    slowed = []
+    base = s.historical_data
+
+    def slow(token, frm, to, interval):
+        if rp.hhmm_of(s.t) >= 1059:
+            s.sleep(1.5)
+            slowed.append(token)
+        return base(token, frm, to, interval)
+
+    s.historical_data = slow
+    rc, books, _ = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and len(slowed) >= 60
+    assert {books[u]["state"] for u in stocks[40:]} == {"CLOSED"}
+    assert {books[u]["signal_hhmm"] for u in stocks[40:]} == {1105}
+    assert {books[u]["state"] for u in stocks[:40]} == {"NO_SIGNAL"}
+
+
+def test_a_hung_history_service_cannot_hold_up_the_open(monkeypatch, tmp_path):
+    """Every call hangs 60 s. Loading must stop by 09:15, not an hour later."""
+    s = _Session(lambda u, hhmm: LV.c)
+    s.names = ["NIFTY", "BANKNIFTY", *(f"S{k:02d}" for k in range(50))]
+    s.history_s, s.history_fails = 60, lambda name, t: True
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 1 and n == 52 and {b["state"] for b in books.values()} == {"NO_LEVELS"}
+    assert s.t <= rp.datetime(2026, 12, 7, 9, 15, 30)
+
+
+def test_a_short_history_outage_at_start_up_recovers_every_name(monkeypatch, tmp_path):
+    s = _Session(lambda u, hhmm: LV.c)
+    s.history_fails = lambda name, t: t < rp.datetime(2026, 12, 7, 9, 8)
+    rc, books, _ = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and {b["state"] for b in books.values()} == {"NO_SIGNAL"}
+
+
+def _fifty(session):
+    session.names = ["NIFTY", "BANKNIFTY", *(f"S{k:02d}" for k in range(50))]
+    session.history_s = 1                    # the throttle's pace
+    return session
+
+
+def test_a_flaky_history_service_still_loads_every_name_by_the_open(monkeypatch, tmp_path):
+    """2026-12-24, 15:28: Kotak's history failed about every other call for minutes
+    ("circuit breaker is open"); a fixed 20 s wait after each loaded 3 of 52."""
+    s = _fifty(_Session(lambda u, hhmm: LV.c))
+    calls = []
+
+    def fails(name, t):
+        calls.append(name)
+        return len(calls) % 5 < 2 or rp.datetime(2026, 12, 7, 9, 6) < t < rp.datetime(
+            2026, 12, 7, 9, 7)
+
+    s.history_fails = fails
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and n == 52 and {b["state"] for b in books.values()} == {"NO_SIGNAL"}
+
+
+@pytest.mark.parametrize("lacking,state", [(2, "NO_SIGNAL"), (99, "NO_LEVELS")])
+def test_an_answer_without_the_previous_session_is_asked_again(monkeypatch, tmp_path, lacking,
+                                                               state):
+    """Kotak answered two-day requests with one day. A few tries later it was
+    whole; a session that stays incomplete sits out, and holds up nobody."""
+    s = _Session(lambda u, hhmm: LV.c)
+    base, asked = s.historical_data, []
+
+    def partial(token, frm, to, interval):
+        rows = base(token, frm, to, interval)
+        if token == 0 and frm < TODAY:
+            asked.append(1)
+            if len(asked) <= lacking:
+                return [r for r in rows if not r["date"].startswith(str(PREV))]
+        return rows
+
+    s.historical_data = partial
+    rc, books, _ = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and books["NIFTY"]["state"] == state
+    assert books["TCS"]["state"] == "NO_SIGNAL" and len(asked) <= 4

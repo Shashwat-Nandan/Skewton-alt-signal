@@ -1,4 +1,4 @@
-"""Camarilla H4/L4 breakout PAPER runner (NIFTY, BANKNIFTY; stocks by flag).
+"""Camarilla H4/L4 breakout PAPER runner (NIFTY, BANKNIFTY and the NIFTY 50 stocks).
 
 PAPER ONLY. The strategy failed its backtest (research PR #34); this is the
 owner's forward check (2026-12-06). No order call exists here, and the book
@@ -14,8 +14,11 @@ Session:
      underlying sits out today, loudly.
   4. Restore today's books after a restart. A restored book is never dropped,
      even when a lookup fails: it carries its own levels.
-  5. Poll one batched quote (index + future of every underlying) every
-     --poll-seconds and just after each 5-minute boundary. The index LTP at a
+  5. Just after each 5-minute boundary, quote the index/stock and future of
+     every unfinished underlying (52 = 3 requests). Between boundaries, every
+     --poll-seconds, quote only the indexes and the open trades (a waiting
+     stock acts on 5-minute closes only), to spare the quota the live pair
+     runner shares. A name with no price is retried; the others go on. The index LTP at a
      boundary is that bar's close; an entry fills at the future's LTP on the
      same poll. Flat at 15:20.
   6. Every book remembers the last bar close it judged. Bar closes it did not
@@ -32,11 +35,14 @@ Writes data_cache/camarilla_paper_state.json (today's live view, every poll)
 and appends each finished book to data_cache/camarilla_paper_ledger.jsonl
 (one line per underlying per day; readers keep the last line per id).
 
-    python -m runners.run_paper_camarilla [--underlyings NIFTY,BANKNIFTY]
+    python -m runners.run_paper_camarilla [--underlyings NIFTY,BANKNIFTY,NIFTY50]
+
+NIFTY50 stands for the constituents in market_data/nifty50_weights.csv.
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
 import sys
@@ -75,6 +81,7 @@ from strategies.camarilla_breakout import (
     NO_SIGNAL,
     OPEN,
     PENDING,
+    SKIPPED,
     WAITING,
     BreakoutBook,
     camarilla,
@@ -93,10 +100,23 @@ HALT_NEW_SCOPED = scoped_halt_new_entries_path("camarilla")
 # Index quote / scrip-master names; a stock trades under its own symbol.
 INDEX_SPOT = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK"}
 DEFAULT_UNDERLYINGS = "NIFTY,BANKNIFTY"
+NIFTY50_GROUP = "NIFTY50"
+NIFTY50_PATH = HERE / "market_data" / "nifty50_weights.csv"
+# Furthest an entry may be beyond H4/L4 (owner, 2026-12-24: BANKNIFTY only).
+MAX_ENTRY_SLIP = {"BANKNIFTY": 0.002}
+LEVEL_RETRY_MAX_S = 20           # wait after failures in a row: 2, 4, 8, 16, 20 s
+LEVEL_ATTEMPTS = 6               # per name on a network error, when other names do load
+PARTIAL_ATTEMPTS = 4             # per name on an answer without the whole previous session
+LEVELS_DEADLINE = (9, 14)        # no history call for levels starts after this
+LATE_START_LEVELS_S = 180        # ...or this long after a start later than that
+DRY_RUN_LEVELS_S = 540           # a dry run gets what the 09:05 start has
+RESTART_LEVELS_S = 30            # ...or this long when restored trades are waiting
+BACKFILL_BATCH = 10              # history calls (1 s each) between two quote polls
+ABSENT_ALERT_S = 120             # no price this long: flagged on the page
 QUOTE_BATCH = 40                 # Kotak rejects 50 keys in one call
 SILENT_FAIL_POLLS = 20           # ~5 minutes of failed polls at 15 s
 REGULAR_FIRST, REGULAR_LAST = 915, 1525   # bar STARTS of the regular session
-TERMINAL = {CLOSED, NO_SIGNAL, MISSED}
+TERMINAL = {CLOSED, NO_SIGNAL, MISSED, SKIPPED}
 PRE_OPEN = 910                   # the boundary before the first bar close (09:20)
 LAST_CLOSE = 1530
 LIVE_TOLERANCE_S = 60            # a boundary polled later than this is judged from history
@@ -140,6 +160,21 @@ def previous_session(today: date, holidays) -> date:
 
 # ----------------------------------------------------------------- instruments
 
+def expand_underlyings(text: str) -> List[str]:
+    """The --underlyings list, NIFTY50 replaced by its constituents, no repeats."""
+    out: List[str] = []
+    for u in (x.strip().upper() for x in text.split(",") if x.strip()):
+        if u == NIFTY50_GROUP:
+            with open(NIFTY50_PATH, newline="", encoding="utf-8") as f:
+                names = [r["symbol"].strip().upper() for r in csv.DictReader(f)]
+            if len(names) != 50:
+                raise RuntimeError(f"{NIFTY50_PATH.name} has {len(names)} symbols, not 50")
+            out += names
+        else:
+            out.append(u)
+    return list(dict.fromkeys(out))
+
+
 def resolve_contracts(nse: List[dict], nfo: List[dict], underlyings: List[str],
                       today: date) -> Tuple[Dict[str, dict], Dict[str, str]]:
     """({underlying: contract}, {underlying: problem}). A problem is one
@@ -180,15 +215,20 @@ def regular_bars(candles: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values(["date", "start"]).reset_index(drop=True)
 
 
+class IncompleteSession(RuntimeError):
+    """History answered without what the levels need. Kotak does this for a while
+    and then serves the full session (seen 2026-12-24), so it is worth retrying."""
+
+
 def session_levels(bars: pd.DataFrame, prev: date):
     """(Levels, n_bars) from the previous session, as the backtest builds them:
     high and low of the regular bars, close of the 15:25 bar."""
     day = bars[bars["date"] == prev]
     if day.empty:
-        raise RuntimeError(f"no 5-minute bars for the previous session {prev}")
+        raise IncompleteSession(f"no 5-minute bars for the previous session {prev}")
     last = day[day["start"] == REGULAR_LAST]
     if last.empty:
-        raise RuntimeError(f"previous session {prev} has no 15:25 bar, so no close")
+        raise IncompleteSession(f"previous session {prev} has no 15:25 bar, so no close")
     lv = camarilla(float(day["high"].max()), float(day["low"].min()),
                    float(last["close"].iloc[0]))
     return lv, len(day)
@@ -266,44 +306,78 @@ def step(book: BreakoutBook, now: int, boundary: Optional[int], index_px: float,
     book.on_time(now, index_px, fut_px)
 
 
+def is_live(now: datetime) -> bool:
+    """Is a quote taken at ``now`` still the close of the bar just ended?"""
+    b = boundary_at_or_before(now)
+    b_time = now.replace(hour=b // 100, minute=b % 100, second=0, microsecond=0)
+    return (now - b_time).total_seconds() <= LIVE_TOLERANCE_S
+
+
+def unseen_upto(seen: int, now: datetime, have_close: bool) -> int:
+    """The last bar close that must come from history. ``have_close``: a quote
+    taken live at the boundary just passed is in hand. Nothing is unseen when
+    this is not after ``seen``."""
+    b_now = boundary_at_or_before(now)
+    return add_minutes(b_now, -5) if have_close else b_now
+
+
+def due(books: Dict[str, BreakoutBook], seen: Dict[str, int], contracts: Dict[str, dict],
+        now: datetime) -> Dict[str, dict]:
+    """The contracts to quote on this poll: every unfinished book with a bar
+    close to judge; otherwise only open trades and the indexes."""
+    b_now = boundary_at_or_before(now)
+    return {u: contracts[u] for u, b in books.items()
+            if u in contracts and b.state not in TERMINAL
+            and (b_now > seen[u] or b.state in (OPEN, PENDING) or u in INDEX_SPOT)}
+
+
 def advance(book: BreakoutBook, seen: int, now: datetime, index_px: float, fut_px: float,
-            can_enter: bool, fetch_bars, log: logging.Logger) -> int:
+            can_enter: bool, fetch_bars, log: logging.Logger,
+            close_px: Optional[float] = None) -> int:
     """One poll for one book; returns the last bar close now judged.
 
-    The boundary just passed is judged live only when this poll is within
-    LIVE_TOLERANCE_S of it (the LTP is then that bar's close). Every earlier
-    unjudged close, and a boundary polled too late, is judged from history
-    (``fetch_bars()``, fetched now so it has the latest bars)."""
+    ``close_px`` is the spot quoted live at the boundary just passed, if any
+    (this poll's own price when it is itself that early). It judges that bar
+    however late this runs. Every earlier unjudged close comes from history
+    (``fetch_bars()``, fetched now so it has the latest bars), and then this
+    poll's price is not acted on: it is old by the time history arrives. An
+    entry armed here fills on the next poll."""
+    if close_px is None and is_live(now):
+        close_px = index_px
     b_now = boundary_at_or_before(now)
-    b_time = now.replace(hour=b_now // 100, minute=b_now % 100, second=0, microsecond=0)
-    live = (now - b_time).total_seconds() <= LIVE_TOLERANCE_S
-    new = None
-    if b_now > seen:
-        upto = add_minutes(b_now, -5) if live else b_now
-        if upto > seen:
-            log.warning("%s: bar closes after %04d up to %04d were not seen live; judging "
-                        "them from history", book.underlying, seen, upto)
-            catch_up(book, fetch_bars(), seen, upto, log)
-        new = b_now if live else None
-        seen = b_now
+    upto = unseen_upto(seen, now, close_px is not None)
+    if upto > seen:
+        log.warning("%s: bar closes after %04d up to %04d were not seen live; judging "
+                    "them from history", book.underlying, seen, upto)
+        catch_up(book, fetch_bars(), seen, upto, log)
+        if close_px is not None:
+            book.on_bar_close(b_now, close_px, can_enter=can_enter)
+        return b_now
+    new = b_now if b_now > seen else None
+    if new is not None and close_px != index_px:
+        book.on_bar_close(new, close_px, can_enter=can_enter)    # judged on its own close
+        new = None
     step(book, hhmm_of(now), new, index_px, fut_px, can_enter=can_enter)
-    return seen
+    return max(seen, b_now)
 
 
 def poll(client, contracts: Dict[str, dict]) -> Dict[str, Tuple[float, float]]:
-    """{underlying: (index LTP, future LTP)}. Any failure raises: a partial
-    poll would act on some books with stale prices."""
+    """{underlying: (index LTP, future LTP)}, leaving out a name without both
+    prices. A failed request raises, and so does an answer with no price at all
+    when an index was asked for (an index always has one). Stocks alone coming
+    back empty is not an outage: they are tracked and flagged by the caller."""
     keys = [k for c in contracts.values() for k in (c["spot_key"], c["fut_key"])]
     quoted: Dict[str, dict] = {}
     for i in range(0, len(keys), QUOTE_BATCH):
-        quoted.update(client.quote(keys[i:i + QUOTE_BATCH]) or {})
+        quoted.update(client.quote(keys[i:i + QUOTE_BATCH], omit_missing=True) or {})
     out = {}
     for u, c in contracts.items():
         idx = (quoted.get(c["spot_key"]) or {}).get("last_price")
         fut = (quoted.get(c["fut_key"]) or {}).get("last_price")
-        if not idx or not fut:
-            raise RuntimeError(f"{u}: no LTP for {c['spot_key'] if not idx else c['fut_key']}")
-        out[u] = (float(idx), float(fut))
+        if idx and fut:
+            out[u] = (float(idx), float(fut))
+    if not out and any(u in INDEX_SPOT for u in contracts):
+        raise RuntimeError(f"no LTP for any of {len(contracts)} underlyings")
     return out
 
 
@@ -385,7 +459,17 @@ def ledger_ids() -> set:
 
 def append_ledger(book: BreakoutBook, log: logging.Logger) -> None:
     """One line per finished book. Readers keep the last line per id."""
-    row = book.to_dict()
+    append_row(book.to_dict(), log)
+
+
+def append_sat_out(u: str, today: date, why: str, log: logging.Logger) -> None:
+    """An underlying with no levels today is a line too: a day missing from
+    the ledger would look like a day without a signal."""
+    append_row({"id": f"{today.isoformat()}:{u}", "underlying": u, "day": today.isoformat(),
+                "state": "NO_LEVELS", "lot": 0, "levels": {}, "note": why, "net_inr": None}, log)
+
+
+def append_row(row: dict, log: logging.Logger) -> None:
     if (row["id"], row["state"]) in ledger_ids():
         return
     with open(LEDGER_PATH, "a", encoding="utf-8") as f:
@@ -396,12 +480,17 @@ def append_ledger(book: BreakoutBook, log: logging.Logger) -> None:
 
 # ----------------------------------------------------------------- main
 
+def alert_operator(log: logging.Logger, text: str) -> None:
+    from runners.run_paper_pairs import alert_operator as send
+    send(log, text)
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Camarilla H4/L4 breakout paper runner")
     ap.add_argument("--mode", choices=["paper"], default="paper",
                     help="paper only: the strategy failed its backtest (PR #34)")
     ap.add_argument("--underlyings", default=DEFAULT_UNDERLYINGS,
-                    help="comma-separated; indexes or NIFTY 50 stock symbols")
+                    help="comma-separated: indexes, stock symbols, or NIFTY50 for all 50")
     ap.add_argument("--poll-seconds", type=float, default=15.0)
     ap.add_argument("--force", action="store_true",
                     help="run on a non-trading day (testing only)")
@@ -420,10 +509,11 @@ def main(argv=None) -> int:
     if not require_trading_day(today, log, force=args.force):
         return 0
     _lock = acquire_lock(LOCK_PATH, log, label="camarilla paper runner")  # noqa: F841
-    underlyings = [u.strip().upper() for u in args.underlyings.split(",") if u.strip()]
+    underlyings = expand_underlyings(args.underlyings)
     log.info("CAMARILLA H4/L4 BREAKOUT — PAPER — %s — %s", today, underlyings)
 
     from core.broker import get_market_client
+    from core.broker.errors import BrokerNetworkError
     from core.broker_throttle import BrokerRateLimiter, throttle_broker
     from market_data.fetch_index_5min import candles_to_frame
 
@@ -434,28 +524,66 @@ def main(argv=None) -> int:
     prev = previous_session(today, load_holidays(HOLIDAYS_PATH))
     restored, seen = load_today_state(today, log)
     books: Dict[str, BreakoutBook] = {}
-    for u in list(dict.fromkeys(underlyings + sorted(restored))):
-        c = contracts.get(u)
-        if u in restored:                           # carries its own levels: never dropped
-            books[u] = restored[u]
-            if c is None and restored[u].state not in TERMINAL:
-                problems[u] = (problems.get(u, "not resolved")
-                               + "; today's restored book is kept but cannot be priced")
-            continue
-        if c is None:
+
+    def levels_for(c: dict):
+        candles = candles_to_frame(client.historical_data(
+            c["spot_token"], prev - timedelta(days=1), today, "5minute") or [])
+        return session_levels(regular_bars(candles), prev)
+
+    for u, b in restored.items():                   # carry their own levels: never dropped
+        books[u] = b
+        b.max_entry_slip = MAX_ENTRY_SLIP.get(u)
+        if u not in contracts and b.state not in TERMINAL:
+            problems[u] = (problems.get(u, "not resolved")
+                           + "; today's restored book is kept but cannot be priced")
+    began = datetime.now()
+    deadline = began.replace(hour=LEVELS_DEADLINE[0], minute=LEVELS_DEADLINE[1], second=0,
+                             microsecond=0)
+    if args.dry_run:
+        deadline = began + timedelta(seconds=DRY_RUN_LEVELS_S)
+    elif any(b.state not in TERMINAL for b in books.values()):
+        deadline = began + timedelta(seconds=RESTART_LEVELS_S)
+    elif began >= deadline:
+        deadline = began + timedelta(seconds=LATE_START_LEVELS_S)
+    queue = [u for u in underlyings if u in contracts and u not in books]
+    attempts: Dict[str, int] = {}
+    last_error: Dict[str, str] = {}
+    in_a_row = 0
+    while queue:
+        u = queue.pop(0)
+        c = contracts[u]
+        if datetime.now() >= deadline:
+            problems[u] = ("levels: not loaded by the deadline"
+                           + (f" ({last_error[u]})" if u in last_error else ""))
+            contracts.pop(u)
             continue
         try:
-            candles = candles_to_frame(client.historical_data(
-                c["spot_token"], prev - timedelta(days=1), today, "5minute") or [])
-            lv, n = session_levels(regular_bars(candles), prev)
+            lv, n = levels_for(c)
+        except (BrokerNetworkError, IncompleteSession) as e:
+            attempts[u] = attempts.get(u, 0) + 1
+            last_error[u] = f"{type(e).__name__}: {e}"
+            partial = isinstance(e, IncompleteSession)
+            if (attempts[u] >= PARTIAL_ATTEMPTS if partial
+                    else books and attempts[u] >= LEVEL_ATTEMPTS):
+                problems[u] = f"levels: {last_error[u]}"
+                contracts.pop(u)
+                continue
+            log.warning("%s: no levels yet (%s); will retry", u, e)
+            # An index soon again, a stock after the others.
+            queue.insert(5 if u in INDEX_SPOT else len(queue), u)
+            in_a_row = 0 if partial else in_a_row + 1
+            time.sleep(min(LEVEL_RETRY_MAX_S, 2 ** max(1, in_a_row)))
+            continue
         except Exception as e:                      # one underlying sits out, loudly
             problems[u] = f"levels: {type(e).__name__}: {e}"
             contracts.pop(u)
             continue
+        in_a_row = 0
         if n < 75:
             log.warning("%s: previous session %s has %d of 75 regular bars; H/L from those",
                         u, prev, n)
-        books[u] = BreakoutBook(u, today.isoformat(), lv, c["lot"], fut_symbol=c["fut_symbol"])
+        books[u] = BreakoutBook(u, today.isoformat(), lv, c["lot"], fut_symbol=c["fut_symbol"],
+                                max_entry_slip=MAX_ENTRY_SLIP.get(u))
         seen[u] = PRE_OPEN
         log.info("%s levels from %s: L5 %.1f L4 %.1f L3 %.1f C %.1f H3 %.1f H4 %.1f H5 %.1f; "
                  "future %s lot %d", u, prev, lv.l5, lv.l4, lv.l3, lv.c, lv.h3, lv.h4, lv.h5,
@@ -495,6 +623,9 @@ def main(argv=None) -> int:
         log.info("Dry run: contracts and levels resolved; wrote %s (the live state file is "
                  "untouched); not polling.", DRYRUN_PATH.name)
         return 0 if books else 1
+    for u, e in problems.items():
+        if u not in books:
+            append_sat_out(u, today, e, log)
     if not books:
         write_state(today, books, contracts, problems, seen, "no books", args.poll_seconds,
                     halt_flags())
@@ -512,6 +643,39 @@ def main(argv=None) -> int:
     if now < open_at:
         sleep_until(open_at, log)
 
+    closes: Dict[str, Tuple[int, float]] = {}       # the spot quoted live at a boundary
+    absent: Dict[str, datetime] = {}                # first poll without a price
+
+    def note_change(b: BreakoutBook, before: str) -> None:
+        if b.state != before:
+            log.info("%s: %s -> %s %s", b.underlying, before, b.state, b.to_dict())
+        if b.state in TERMINAL and before not in TERMINAL:
+            append_ledger(b, log)
+
+    def watch_absent(asked: Dict[str, dict], prices: dict, now: datetime) -> None:
+        """A name the broker answers for without a price. Flagged on the page
+        after ABSENT_ALERT_S, with a page to the operator for an open trade or an
+        index; an open trade is judged on history bars meanwhile."""
+        for u in prices:
+            if absent.pop(u, None) and problems.pop(u, None):
+                log.info("%s: priced again", u)
+        for u in sorted(set(asked) - set(prices)):
+            b = books[u]
+            since = absent.setdefault(u, now)
+            if (now - since).total_seconds() < ABSENT_ALERT_S:
+                continue
+            if u not in problems:
+                problems[u] = f"no price from the broker since {since:%H:%M} ({b.state})"
+                log.error("%s: %s", u, problems[u])
+                if b.state == OPEN or u in INDEX_SPOT:
+                    alert_operator(log, f"Camarilla PAPER: {u} {problems[u]}")
+            upto = add_minutes(boundary_at_or_before(now), -5)   # a bar late, but complete
+            if b.state == OPEN and upto > seen[u]:
+                before = b.state
+                catch_up(b, fetch(u), seen[u], upto, log)
+                seen[u] = upto
+                note_change(b, before)
+
     install_signal_handlers(log)
     heartbeat = HeartbeatTracker(threshold=SILENT_FAIL_POLLS, sentinel_path=SILENT_FAIL_FLAG,
                                  log=log)
@@ -521,25 +685,42 @@ def main(argv=None) -> int:
             now = datetime.now()
             halt = halt_flags()
             errored = False
-            if not halt["all"]:
+            asked = due(books, seen, contracts, now)
+            backfilled = False
+            if asked and not halt["all"]:
                 try:
-                    prices = poll(client, contracts)
+                    prices = poll(client, asked)
                 except Exception as e:
                     errored = True
                     log.warning("poll failed: %s: %s", type(e).__name__, e)
                 else:
-                    for u, b in books.items():
-                        if u not in prices:
-                            continue
-                        before = b.state
+                    b_now = boundary_at_or_before(now)
+                    if is_live(now):
+                        for u, (spot, _) in prices.items():
+                            if b_now > seen[u] and closes.get(u, (0, 0.0))[0] != b_now:
+                                closes[u] = (b_now, spot)
+
+                    def close_of(u: str) -> Optional[float]:
+                        return closes[u][1] if closes.get(u, (0, 0.0))[0] == b_now else None
+
+                    def is_behind(u: str) -> bool:
+                        return unseen_upto(seen[u], now, close_of(u) is not None) > seen[u]
+
+                    # Prices in hand first; then history, open trades first, a
+                    # batch at a time so the next quote poll is never far off.
+                    behind = sorted((u for u in prices if is_behind(u)),
+                                    key=lambda u: (books[u].state != OPEN, u not in INDEX_SPOT))
+                    backfilled = bool(behind)
+                    for u in [u for u in prices if u not in behind] + behind[:BACKFILL_BATCH]:
+                        b, before = books[u], books[u].state
                         seen[u] = advance(b, seen[u], now, *prices[u],
                                           can_enter=not halt["new_entries"],
-                                          fetch_bars=lambda u=u: fetch(u), log=log)
-                        if b.state != before:
-                            log.info("%s: %s -> %s %s", u, before, b.state, b.to_dict())
-                        if b.state in TERMINAL and before not in TERMINAL:
-                            append_ledger(b, log)
-            if heartbeat.record_tick(n_ran=0 if halt["all"] else 1, n_errored=int(errored)):
+                                          fetch_bars=lambda u=u: fetch(u), log=log,
+                                          close_px=close_of(u))
+                        note_change(b, before)
+                    watch_absent(asked, prices, now)
+            if heartbeat.record_tick(n_ran=1 if asked and not halt["all"] else 0,
+                                     n_errored=int(errored)):
                 status = "silent-fail"
                 break
             done = all(b.state in TERMINAL for b in books.values())
@@ -547,6 +728,8 @@ def main(argv=None) -> int:
                         "done" if done else status, args.poll_seconds, halt)
             if done or datetime.now() >= hard_stop:
                 break
+            if backfilled:
+                continue                            # armed entries and the rest: fresh quotes now
             nxt_boundary = datetime.now().replace(second=2, microsecond=0)
             nxt_boundary += timedelta(minutes=5 - nxt_boundary.minute % 5)
             wait = min(args.poll_seconds, (nxt_boundary - datetime.now()).total_seconds())

@@ -1,12 +1,13 @@
 [Unit]
-Description=Fire camarilla-paper.service Mon–Fri at 09:13 IST
+Description=Fire camarilla-paper.service Mon–Fri at 09:05 IST
 
 [Timer]
-# 09:13 IST: after the 09:11/09:12 pair runners refresh the cached Kotak
-# session (this runner never logs in), before the 09:15 open. The runner
+# 09:05 IST: levels for 52 names take about a minute of history calls; done
+# before the 09:11/09:12 pair runners start on the same Kotak quota. This runner
+# never logs in: quotes and history need the consumer key only. It
 # self-gates on trading days and refuses after 15:30, so Persistent is safe:
 # a late start replays the missed history and marks earlier signals MISSED.
-OnCalendar=Mon..Fri *-*-* 09:13:00 Asia/Kolkata
+OnCalendar=Mon..Fri *-*-* 09:05:00 Asia/Kolkata
 Persistent=true
 Unit=camarilla-paper.service
 

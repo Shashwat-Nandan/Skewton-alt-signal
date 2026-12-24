@@ -129,3 +129,22 @@ def test_a_state_file_without_a_date_is_an_error_not_a_500(cache):
                                                    "books": []}))
     r = cr.camarilla_paper()
     assert r.today is None and "date" in r.state_error
+
+
+def test_fifty_stocks_stay_readable(cache):
+    """Quiet days are counted, not listed; a sit-out is listed but is not a
+    session; totals never carry a verdict; indexes come first."""
+    rp.append_ledger(_trade("2026-12-24", LV.h5 + 1, 24500.0), LOG)
+    rp.append_ledger(_trade("2026-12-24", 24150.0, 24260.0, u="TCS"), LOG)
+    quiet = cb.BreakoutBook("ACC", "2026-12-24", LV, lot=1)
+    quiet.on_bar_close(1435, LV.c)
+    rp.append_ledger(quiet, LOG)
+    rp.append_sat_out("SBIN", date(2026, 12, 24), "no 15:25 bar", LOG)
+    r = cr.camarilla_paper()
+    assert {b.underlying: b.state for b in r.history} == {
+        "NIFTY": "CLOSED", "TCS": "CLOSED", "SBIN": "NO_LEVELS"}
+    assert r.ledger_skipped_lines == 0 and r.history_total == 3
+    assert [g.underlying for g in r.gates] == ["NIFTY", "ACC", "SBIN", "TCS"]
+    assert {g.underlying: g.sessions for g in r.gates}["SBIN"] == 0
+    assert [(g.underlying, g.trades, g.verdict) for g in r.totals] == [
+        ("Indexes", 1, ""), ("Stocks", 1, "")]
