@@ -72,6 +72,8 @@ class IntradayTrendStrategy:
     short: Optional[int] = None
     long: Optional[int] = None
     offset: float = 0.0
+    # ₹ kept from trades booked at an earlier lot size (see rebase_lot)
+    rupees_offset: float = 0.0
 
     # ── live state (not set by caller) ────────────────────────────────
     pos: int = 0
@@ -203,7 +205,17 @@ class IntradayTrendStrategy:
 
     # ── reporting ─────────────────────────────────────────────────────
     def realized_rupees(self) -> float:
-        return self.realized_points * self.lot_size
+        return self.realized_points * self.lot_size + self.rupees_offset
+
+    def rebase_lot(self, lot_size: int) -> None:
+        """Use `lot_size` from here on, leaving ₹ already booked unchanged.
+
+        Cumulative ₹ is points × lot, and the scoreboard scores its day-to-day
+        change. Swapping the lot alone would revalue every past trade at once
+        and print a P&L jump that no trade made."""
+        if lot_size != self.lot_size:
+            self.rupees_offset += self.realized_points * (self.lot_size - lot_size)
+            self.lot_size = lot_size
 
     def session_trades(self) -> list:
         """Trades closed during the CURRENT session only (the book carries prior
@@ -230,6 +242,7 @@ class IntradayTrendStrategy:
             "n_trades": len(self.trades),
             "realized_points": round(self.realized_points, 2),
             "realized_rupees": round(self.realized_rupees(), 2),
+            "lot_size": self.lot_size,
             "win_rate": round(wins / len(self.trades), 3) if self.trades else None,
             "open_pos": self.pos,
             "n_bars": self.n_bars,
@@ -247,6 +260,7 @@ class IntradayTrendStrategy:
             "signal_kind": self.signal_kind, "stop_ticks": self.stop_ticks,
             "target_ticks": self.target_ticks, "tick_size": self.tick_size,
             "cost_per_unit": self.cost_per_unit, "lot_size": self.lot_size,
+            "rupees_offset": self.rupees_offset,
             "allow_short": self.allow_short, "warmup_bars": self.warmup_bars,
             "filter_params": self.filter_params,
             "model": self.model, "mu": self.mu, "short": self.short,
@@ -273,6 +287,7 @@ class IntradayTrendStrategy:
         s.pos = blob["pos"]; s.entry_price = blob["entry_price"]
         s.stop_price = blob["stop_price"]; s.target_price = blob["target_price"]
         s.realized_points = blob["realized_points"]; s.n_bars = blob["n_bars"]
+        s.rupees_offset = blob.get("rupees_offset", 0.0)
         s.trades = [TradeRecord(**t) for t in blob["trades"]]
         if blob.get("_filter") is not None:
             s._filter = KalmanTrendFilter.deserialize(blob["_filter"])

@@ -188,6 +188,7 @@ def load_5min_panel(symbols, directory: Path = STF_5MIN_DIR) -> "pd.DataFrame":
     """Wide close panel (index=5-min datetime, columns=symbol) from the per-symbol
     tables written by market_data/fetch_5min_stf.py. Sorted; per-pair alignment is via dropna."""
     frames = {}
+    excluded = set()
     for s in symbols:
         # Follow renames: the 5-min corpus is written per symbol, so a table
         # for a retired ticker still holds that security's history (#226).
@@ -197,13 +198,25 @@ def load_5min_panel(symbols, directory: Path = STF_5MIN_DIR) -> "pd.DataFrame":
                                 parse_dates=["date"])
             except FileNotFoundError:
                 continue
+            # The daily panel is restated in today's price unit; these bars are
+            # as fetched. Mixing the two would seed a filter at one unit and
+            # trade it at another, so a table reaching back past a split sits out.
+            first = pd.Timestamp(df["date"].min()).date()
+            splits = [ex for ex, _ in _universe.price_factors(s) if ex > first]
+            if splits:
+                logger.warning(
+                    "5-min panel: leaving out %s, its bars start %s, before the "
+                    "split/bonus of %s. Refetch from that date to include it.",
+                    s, first, splits[-1])
+                excluded.add(_universe.canonical(s))
+                break
             frames[_universe.canonical(s)] = df.set_index("date")["close"]
             break
     # Rule 12: a missing 5-min table used to be a bare `continue`, so a symbol
     # simply vanished from every Kalman study with no message — the same
     # silent-skip that let two dead tickers survive months in the universe
     # (review of PR #227).
-    _universe.report_unresolved(symbols, frames, f"5-min panel ({directory})",
+    _universe.report_unresolved(symbols, set(frames) | excluded, f"5-min panel ({directory})",
                                 log=logger)
     if not frames:
         return pd.DataFrame()

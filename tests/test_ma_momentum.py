@@ -29,11 +29,11 @@ def test_build_book_uses_frozen_paper_control_windows():
     assert b.signal_kind == "ma"
     assert (b.short, b.long) == (34, 53)
     assert b.target_ticks is None
-    assert b.lot_size == 75
+    assert b.lot_size == 65
     assert b.cost_per_unit == 2.5
     bn = mm.build_book("BANKNIFTY")
     assert (bn.short, bn.long) == (27, 109)
-    assert bn.lot_size == 15
+    assert bn.lot_size == 30
 
 
 def test_unknown_symbol_fails_loud():

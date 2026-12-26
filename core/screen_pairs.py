@@ -59,8 +59,9 @@ _TAIL_DAYS = 30
 # for 10.5 and 6.4 months.
 #
 # Corporate actions belong in core/universe.py, not in edits to this list's
-# history: a rename gets a SYMBOL_ALIASES entry (history carries over), a
-# demerger gets a HISTORY_START cutoff (history does not).
+# history: a rename gets a SYMBOL_ALIASES entry (history carries over), a split
+# or bonus gets a PRICE_FACTORS entry (earlier prices are restated), a demerger
+# gets a HISTORY_START cutoff (history does not).
 # Reconciled weekly by scripts/reconcile_universe.py, which reports both
 # departures and newly-listed F&O names.
 NIFTY_50 = [
@@ -130,10 +131,12 @@ def load_front_month_panel(
     panel = long.pivot(index="TradDt", columns="TckrSymb", values="ClsPric").sort_index()
     panel.index = pd.to_datetime(panel.index)
     # Corporate actions BEFORE coverage is measured: a rename's two part-series
-    # merge into one full-coverage column, and a demerger's pre-cutoff cells
+    # merge into one full-coverage column, pre-split prices are restated in
+    # today's unit, and a demerger's pre-cutoff cells
     # become NaN so the coverage filter — not a truncating dropna — decides
     # whether the symbol has earned enough post-event history (issue #226).
     panel = universe_mod.apply_wide(panel)
+    universe_mod.warn_suspected_splits(panel, "pair screener panel", log=logger)
     # Resolve against the RECENT TAIL, not the full-archive columns. A symbol
     # that traded for years and then stopped still HAS a column, so checking
     # `panel.columns` would have stayed silent for all 10.5 months of the

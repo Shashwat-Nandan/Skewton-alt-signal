@@ -66,7 +66,7 @@ class RiskReading:
 
 def read_book_equities(runner_state: Path = RUNNER_STATE) -> Optional[Dict[str, float]]:
     """Realized ₹ PER book ("SYMBOL:kalman"/"SYMBOL:ma"), reading ONLY numbers from
-    the runner state file (realized_points × lot_size). No maker code is imported —
+    the runner state file (realized_points × lot_size + rupees_offset). No maker code is imported —
     the monitor's isolation depends on this.
 
     Returns None (not {}) when the file is absent/unparseable or a book's numbers
@@ -94,7 +94,9 @@ def read_book_equities(runner_state: Path = RUNNER_STATE) -> Optional[Dict[str, 
             pts, lot = book.get("realized_points"), book.get("lot_size")
             if pts is None or lot is None:
                 return None                       # malformed → unknown, fail closed
-            out[f"{sym}:{side}"] = float(pts) * float(lot)
+            # rupees_offset: ₹ booked at an earlier lot size (absent before 2026-12-26)
+            out[f"{sym}:{side}"] = (float(pts) * float(lot)
+                                    + float(book.get("rupees_offset") or 0.0))
     return out
 
 

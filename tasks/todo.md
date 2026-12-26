@@ -1,3 +1,29 @@
+# Index lots and stock splits — 2026-12-26
+
+Owner request: check tickers and lot sizes, then fix what was wrong.
+
+Checked against NSE fo_mktlots.csv, the 2026-12-24 F&O bhavcopy and Kite's
+instrument master: all 57 stock tickers in use are live and the three sources
+agree on every lot. Live stock lots come from the broker master, so they are right.
+
+- [x] `ma_momentum` / `kalman_trend` lots 75 / 15 -> 65 / 30 (NSE, January 2026
+      series). ₹ already booked stays as booked (`rebase_lot`); trades from the
+      first session after deploy use the new lot. **₹ totals span two lot bases:
+      compare points, not ₹, across the change.** Each sidecar row now carries
+      `lot_size`, so the first file showing 65 / 30 marks the seam.
+- [x] ma_momentum logs CRITICAL when the instrument master disagrees with LOT_SIZE.
+- [x] Synthetic backtest defaults: BANKNIFTY 30, FINNIFTY 60.
+- [x] `core.universe.PRICE_FACTORS`: ten splits/bonuses since May 2024, applied
+      in `load_front_month_panel` and `load_stf_panel`. Factors are NSE's own lot
+      ratios across each ex-date.
+- [x] A one-session fall below 0.70x that is not listed logs a WARNING.
+- [x] 5-min Kalman research leaves out a table that starts before a split.
+- [ ] Owner: did any pair or calendar hold TECHM over 2026-11-27 -> 11-30? Saved
+      legs keep the old lot and entry price, so their P&L would be wrong.
+- [ ] Owner: `NIFTY_50` differs from the index by 7 names each way. Not changed.
+- [ ] Pair backtest results that span a split predate this fix. Not re-run.
+      The §6.3 ₹ figures in docs/research were computed at lots 75 / 15.
+
 # NSE 2027 holidays — 2026-12-24
 
 - [x] Ten closed weekdays from circular NSE/FAOP/78112 (2026-12-22), read from

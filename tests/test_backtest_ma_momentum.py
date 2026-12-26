@@ -25,7 +25,7 @@ def test_frozen_params_are_the_paper_control():
     assert (n["short"], n["long"]) == (34, 53)
     assert (b["short"], b["long"]) == (27, 109)
     assert n["target_ticks"] is None and b["target_ticks"] is None
-    assert m.LOT_SIZE == {"NIFTY": 75, "BANKNIFTY": 15}
+    assert m.LOT_SIZE == {"NIFTY": 65, "BANKNIFTY": 30}   # NSE, Jan 2026 series on
     assert m.COST_PER_UNIT_POINTS == 2.5
     assert m.FIT_START == date(2026, 6, 5)
 

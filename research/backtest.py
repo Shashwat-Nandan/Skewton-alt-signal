@@ -224,7 +224,7 @@ class MockKite:
         return {"user_name": "Backtest", "user_id": "BT0000", "exchanges": ["NSE", "NFO"], "products": ["NRML"]}
 
 
-_DEFAULT_LOT_SIZE = {"NIFTY": 65, "BANKNIFTY": 15, "FINNIFTY": 25}
+_DEFAULT_LOT_SIZE = {"NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 60}
 
 
 def generate_synthetic_data(
