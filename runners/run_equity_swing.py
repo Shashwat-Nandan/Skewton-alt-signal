@@ -56,6 +56,7 @@ from core.runner_common import (  # noqa: E402
     assert_disk_space_ok,
     assert_timezone_ist,
 )
+from core.universe import canonical, restate_position_row  # noqa: E402
 
 
 def _setup_logging(today: date) -> logging.Logger:
@@ -71,15 +72,26 @@ def _setup_logging(today: date) -> logging.Logger:
 
 
 def _load_open_positions_into_strategy(strategy, log: logging.Logger) -> int:
-    """Resume in-memory position state from dashboard.db on startup."""
+    """Resume in-memory position state from dashboard.db on startup. Rows left
+    unmanaged by a ticker change are counted in strategy.n_unmanaged_rows, which
+    the caller turns into a non-zero exit."""
     from backend import db
     from strategies.varsity_equity_swing import EquityPosition
     rows = db.list_equity_positions(status="OPEN")
     n = 0
+    strategy.n_unmanaged_rows = 0
     for r in rows:
         try:
+            restated = restate_position_row(r)
+            if restated is not None:
+                db.restate_position("equity_positions", restated)
+                log.warning("[%s] position restated for a split: qty %s -> %s, entry "
+                            "₹%.2f -> ₹%.2f, stop ₹%.2f -> ₹%.2f", r["symbol"], r["qty"],
+                            restated["qty"], r["entry_px"], restated["entry_px"],
+                            r["current_sl"], restated["current_sl"])
+                r = restated
             pos = EquityPosition(
-                symbol=r["symbol"], side=r["side"],
+                symbol=canonical(r["symbol"]), side=r["side"],
                 entry_dt=pd.Timestamp(r["entry_dt"]),
                 entry_px=float(r["entry_px"]),
                 qty=int(r["qty"]),
@@ -93,6 +105,14 @@ def _load_open_positions_into_strategy(strategy, log: logging.Logger) -> int:
             pos.last_mtm_px = float(r["last_mtm_px"] or pos.entry_px)
             if r["last_mtm_dt"]:
                 pos.last_mtm_dt = pd.Timestamp(r["last_mtm_dt"])
+            if pos.symbol in strategy.positions:
+                strategy.n_unmanaged_rows += 1
+                log.error(
+                    "OPEN equity_positions row id=%s (%s) is a second position in "
+                    "%s after its ticker change — it is UNMANAGED (no stop, target or "
+                    "MTM). Close or merge the row in the DB.", r["id"], r["symbol"],
+                    pos.symbol)
+                continue
             strategy.positions[pos.symbol] = pos
             strategy._db_id_by_symbol = getattr(strategy, "_db_id_by_symbol", {})
             strategy._db_id_by_symbol[pos.symbol] = int(r["id"])
@@ -592,6 +612,10 @@ def main() -> int:
     except Exception as e:
         log.exception("generate_eod_report failed: %s", e)
 
+    if getattr(strategy, "n_unmanaged_rows", 0):
+        log.error("Session complete, but %d open position(s) are unmanaged (see above).",
+                  strategy.n_unmanaged_rows)
+        return 1
     log.info("Session complete. Exiting cleanly.")
     return 0
 

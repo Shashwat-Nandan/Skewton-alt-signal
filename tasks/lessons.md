@@ -1,5 +1,15 @@
 # Lessons
 
+## A constant copied from the exchange goes stale without an error
+
+- 2026-12-26: two paper books used index lots 75 / 15 a year after NSE moved to
+  65 / 30, and TECHM's 1:1 bonus sat in the pair screen as a 49% crash. Neither
+  raised anything: a wrong lot and an unadjusted split both give plausible numbers.
+- Rules: (1) read lots from the instrument master; where a constant must stay,
+  compare it with the master at startup. (2) A new lot applies to new trades only:
+  cumulative ₹ is points x lot, so changing the lot alone revalues history and
+  prints a P&L jump. (3) A split needs a `core.universe.PRICE_FACTORS` entry.
+
 ## On a daily bar, don't check the entry bar against its whole range
 
 - 2026-10-16: the ADX breakout first booked the entry-bar trail at the

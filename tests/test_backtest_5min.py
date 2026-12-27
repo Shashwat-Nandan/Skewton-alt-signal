@@ -97,3 +97,20 @@ def test_load_5min_panel_reads_and_aligns(tmp_path):
     assert list(panel.columns) == ["PA", "PB"]      # MISSING silently skipped
     assert panel.index.is_monotonic_increasing
     assert len(panel.dropna()) == 10
+
+
+def test_5min_table_reaching_back_past_a_split_sits_out(tmp_path, caplog):
+    """The daily panel that seeds the filter is restated for splits; 5-min bars
+    are as fetched. TECHM bars from before its 2026-11-30 bonus would be traded
+    at twice the seeded price level. Left out by name, not silently."""
+    old = pd.DataFrame({"date": pd.to_datetime(["2026-11-02 09:15", "2026-11-02 09:20"]),
+                        "close": [1800.0, 1801.0]})
+    new = pd.DataFrame({"date": pd.to_datetime(["2026-12-01 09:15", "2026-12-01 09:20"]),
+                        "close": [925.0, 926.0]})
+    old.to_parquet(tmp_path / "TECHM.parquet")
+    old.to_parquet(tmp_path / "PA.parquet")
+    panel = load_5min_panel(["TECHM", "PA"], directory=tmp_path)
+    assert list(panel.columns) == ["PA"]
+    assert "TECHM" in caplog.text and "2026-11-30" in caplog.text
+    new.to_parquet(tmp_path / "TECHM.parquet")
+    assert "TECHM" in load_5min_panel(["TECHM", "PA"], directory=tmp_path).columns

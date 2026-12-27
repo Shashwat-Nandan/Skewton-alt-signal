@@ -39,6 +39,7 @@ from typing import Iterable, Optional
 import pandas as pd
 
 from core.data_cache_io import read_table
+from core.universe import adjust_splits, archive_names, canonical
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +59,7 @@ def load_delivery_panel(
     if not cache_dir.exists():
         return pd.DataFrame(columns=PANEL_COLS)
     if universe is not None:
-        wanted = {s.upper() for s in universe}
+        wanted = archive_names(s.upper() for s in universe)
         paths = [cache_dir / f"{s}.parquet" for s in sorted(wanted)]
     else:
         paths = sorted(cache_dir.glob("*.parquet"))
@@ -71,11 +72,14 @@ def load_delivery_panel(
         except (OSError, ValueError) as e:
             logger.warning("delivery: bad cache table %s: %s", path, e)
             continue
-        df["symbol"] = path.stem.upper()
+        df["symbol"] = canonical(path.stem.upper())
         frames.append(df)
     if not frames:
         return pd.DataFrame(columns=PANEL_COLS)
-    out = pd.concat(frames, ignore_index=True)
+    out = pd.concat(frames, ignore_index=True).drop_duplicates(
+        subset=["symbol", "date"], keep="last")
+    # Share counts in the unit of the split-adjusted closes they are multiplied by.
+    out = adjust_splits(out, (), ("traded_qty", "deliv_qty"))
     return out[PANEL_COLS].sort_values(["symbol", "date"]).reset_index(drop=True)
 
 

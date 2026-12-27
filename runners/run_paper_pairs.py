@@ -91,6 +91,7 @@ from core.screen_pairs import (  # noqa: F401  (re-exported)
     QUALITY_MIN_CORR,
     classify_pair_candidates,
 )
+from core.universe import splits_after
 
 
 HERE = Path(__file__).resolve().parent.parent
@@ -1189,6 +1190,44 @@ def build_orphan_strategies(
     return orphans
 
 
+def block_entries_after_split(strategies, pairs: pd.DataFrame,
+                              log: logging.Logger) -> None:
+    """A split changes the price unit overnight. The seeded history and the
+    quotes are in the new unit from the ex-date, but two things are not: a hedge
+    ratio screened before it, and the ratio, lots and entry prices of a position
+    opened before it. The z-score then looks ordinary while the hedge is off by
+    the split factor, so nothing else refuses the entry.
+
+    No new entry on either until the next screen. A held position is reported,
+    never rewritten: only the operator can match it to the broker."""
+    screened = {}
+    if "last_data_date" in pairs.columns:
+        dates = pd.to_datetime(pairs["last_data_date"], errors="coerce")
+        screened = {(a, b): d.date() for a, b, d in
+                    zip(pairs["symbol_a"], pairs["symbol_b"], dates) if pd.notna(d)}
+    for s in strategies:
+        legs = (s.symbol_a, s.symbol_b)
+        if s.state.legs:
+            entry = s.state.entry_time
+            splits = splits_after(legs, entry.date() if entry else None)
+        else:
+            splits = splits_after(legs, screened.get(legs))
+        if not splits:
+            continue
+        s.allow_new_entries = False
+        what = ", ".join(f"{sym} on {ex}" for sym, ex in splits)
+        if not s.state.legs:
+            log.warning("[%s/%s] split/bonus (%s) is newer than the screened hedge "
+                        "ratio; no new entries until the next screen.", *legs, what)
+            continue
+        msg = (f"[{s.symbol_a}/{s.symbol_b}] {s.mode} position was opened before a "
+               f"split/bonus ({what}). Its saved lots, entry prices and hedge ratio "
+               "are in the old unit, so its P&L and exit signals are WRONG. Check "
+               "it against the broker and square off by hand; no new entries.")
+        log.critical(msg)
+        alert_operator(log, msg)
+
+
 def _fut_underlying(tradingsymbol: str) -> Optional[str]:
     """'M&M26OCTFUT' -> 'M&M'; None for anything that is not a monthly future."""
     m = re.match(r"^(.+?)\d{2}[A-Z]{3}FUT$", tradingsymbol or "")
@@ -1946,6 +1985,9 @@ def main():
             log.warning("[%s/%s] held in the other order; no new entries today.",
                         s.symbol_a, s.symbol_b)
     strategies = strategies + orphans
+    # Before the reconcile: a live book held through a split fails it on the
+    # share count, and this says why.
+    block_entries_after_split(strategies, pairs, log)
 
     # Must be computed AFTER orphans are folded in: a pair represented by any
     # strategy serialises its own blob and needs no carry-forward.

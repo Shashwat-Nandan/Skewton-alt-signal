@@ -30,6 +30,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
+from core.universe import canonical
+
 logger = logging.getLogger(__name__)
 
 RAW_DIR = Path("./data_cache/bhavcopy_raw")
@@ -165,6 +167,10 @@ def build_panel(panel_path: Path = PANEL_PATH, raw_dir: Path = RAW_DIR,
     if not new and existing.empty:
         raise RuntimeError(f"no usable bhavcopy day files under {raw_dir}")
     panel = pd.concat([existing] + new, ignore_index=True) if new else existing
+    # On every load, not only for new days: the cached panel holds a renamed
+    # stock's past under its old ticker, and iv_percentile refuses a name with
+    # less than IVP_MIN_OBS sessions.
+    panel = panel.assign(symbol=panel.symbol.map(canonical))
     panel = panel.sort_values(["symbol", "date"]).reset_index(drop=True)
     if new:
         panel_path.parent.mkdir(parents=True, exist_ok=True)

@@ -87,6 +87,13 @@ class InstrumentBook:
     # holdout's optimism measurable instead of invisible.
     stop_overshoot_points: float = 0.0
     n_stop_fills: int = 0
+    # Keeps overshoot ₹ booked at an earlier lot unchanged (see rebase_lot).
+    stop_overshoot_rupees_offset: float = 0.0
+
+    @property
+    def stop_overshoot_rupees(self) -> float:
+        return (self.stop_overshoot_points * self.book.lot_size
+                + self.stop_overshoot_rupees_offset)
 
     def on_price(self, price: float) -> None:
         level = self.book.stop_price if self.book.pos != 0 else None
@@ -117,6 +124,7 @@ class InstrumentBook:
                 "tradingsymbol": self.tradingsymbol,
                 "last_px": self.last_px,
                 "stop_overshoot_points": round(self.stop_overshoot_points, 4),
+                "stop_overshoot_rupees_offset": self.stop_overshoot_rupees_offset,
                 "n_stop_fills": self.n_stop_fills}
 
     @classmethod
@@ -140,6 +148,16 @@ class InstrumentBook:
         inst.last_px = None if lp is None else float(lp)
         inst.stop_overshoot_points = float(blob.get("stop_overshoot_points") or 0.0)
         inst.n_stop_fills = int(blob.get("n_stop_fills") or 0)
+        inst.stop_overshoot_rupees_offset = float(
+            blob.get("stop_overshoot_rupees_offset") or 0.0)
+        old_lot = blob["book"]["lot_size"]
+        if old_lot != restored.lot_size:
+            inst.stop_overshoot_rupees_offset += (
+                inst.stop_overshoot_points * (old_lot - restored.lot_size))
+            logger.warning(
+                "%s: lot size %s -> %s. ₹ already booked is unchanged; trades "
+                "from now on use the new lot, so ₹ totals span two lot bases.",
+                inst.symbol, old_lot, restored.lot_size)
         return inst
 
 
@@ -173,6 +191,10 @@ def _carried_entry(blob: dict) -> Optional[dict]:
         # failed. Outside it, an unparseable value propagated out of main()
         # and NO sidecar was written for the session at all.
         overshoot_points = float(blob.get("stop_overshoot_points") or 0.0)
+        overshoot_rupees = overshoot_points * lot + float(
+            blob.get("stop_overshoot_rupees_offset") or 0.0)
+        realized_rupees = realized_points * lot + float(
+            book.get("rupees_offset") or 0.0)
         n_stop_fills = int(blob.get("n_stop_fills") or 0)
         trades = book.get("trades") or []
         wins = sum(1 for t in trades
@@ -181,7 +203,8 @@ def _carried_entry(blob: dict) -> Optional[dict]:
             "signal_kind": str(book.get("signal_kind", "ma")),
             "n_trades": len(trades),
             "realized_points": round(realized_points, 2),
-            "realized_rupees": round(realized_points * lot, 2),
+            "realized_rupees": round(realized_rupees, 2),
+            "lot_size": book["lot_size"],
             "win_rate": round(wins / len(trades), 3) if trades else None,
             "open_pos": int(book.get("pos") or 0),
             "n_bars": int(book.get("n_bars") or 0),
@@ -201,7 +224,7 @@ def _carried_entry(blob: dict) -> Optional[dict]:
         "tradingsymbol": blob.get("tradingsymbol") or "",
         "ma": summary,
         "stop_overshoot_points": round(overshoot_points, 2),
-        "stop_overshoot_rupees": round(overshoot_points * lot, 2),
+        "stop_overshoot_rupees": round(overshoot_rupees, 2),
         "n_stop_fills": n_stop_fills,
         # Fail loud in the artifact itself: this row is carried history, not a
         # session result. A reader that ignores it still gets correct totals.
@@ -221,7 +244,7 @@ def eod_report(books: List[InstrumentBook], today: date,
     n_stop_fills = 0
     for b in books:
         s = b.book.book_summary()
-        over_inr = b.stop_overshoot_points * b.book.lot_size
+        over_inr = b.stop_overshoot_rupees
         per.append({"symbol": b.symbol, "tradingsymbol": b.tradingsymbol,
                     "ma": s,
                     "stop_overshoot_points": round(b.stop_overshoot_points, 2),
@@ -502,6 +525,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             logger.error("%s: no front-month future — skipping today; its "
                          "stored book is preserved, not reset", sym)
             continue
+        if int(fut.get("lot_size") or 0) != mm.LOT_SIZE[sym]:
+            logger.critical(
+                "%s: the instrument master says lot %s but LOT_SIZE is %s. ₹ P&L "
+                "and the daily-loss cap are wrong until ma_momentum.LOT_SIZE is "
+                "updated.", sym, fut.get("lot_size"), mm.LOT_SIZE[sym])
         if sym in prior:
             try:
                 inst = InstrumentBook.restore(prior[sym])

@@ -14,11 +14,12 @@ Getting that backwards is silent and expensive: a missed alias throws away
 years of valid history, and a missed cutoff fits betas across two different
 companies and can put a spurious cointegration into the LIVE pair book.
 """
-from datetime import date
+from datetime import date, timedelta
 
 import logging
 import numpy as np
 import pandas as pd
+import pytest
 
 from core import universe as U
 
@@ -54,6 +55,61 @@ class TestRenameKeepsHistory:
         out = U.apply_long(df)
         assert set(out["symbol"]) == {"LTM"}
         assert len(out) == 2, "no row may be lost in the relabel"
+
+
+class TestSplitRestatesHistory:
+    """A split must cost NOTHING either, but relabelling is not enough: TECHM
+    went ex-bonus on 2026-11-30 and its futures price halved overnight. Read
+    raw, that is a 49% crash inside every hedge ratio fitted across it."""
+
+    IDX = pd.to_datetime(["2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01"])
+
+    def test_wide_panel_has_no_step_at_the_ex_date(self):
+        panel = pd.DataFrame({"TECHM": [1869.0, 1825.7, 931.2, 925.65],
+                              "INFY": [10.0, 11.0, 12.0, 13.0]}, index=self.IDX)
+        out = U.apply_wide(panel)
+        assert out["TECHM"].tolist() == [934.5, 912.85, 931.2, 925.65]
+        assert out["INFY"].tolist() == [10.0, 11.0, 12.0, 13.0]
+        assert panel["TECHM"].iloc[0] == 1869.0, "the caller's frame is untouched"
+
+    def test_long_frame_keeps_contract_value(self):
+        # Backtest P&L is price x lot. Restating one without the other would
+        # change the size of every position held before the split.
+        df = pd.DataFrame({
+            "date": [date(2026, 11, 27), date(2026, 11, 30)],
+            "symbol": ["TECHM", "TECHM"], "close": [1825.7, 931.2],
+            "spot": [1820.0, 930.0], "lot_size": [600, 1200], "volume": [5, 6]})
+        out = U.apply_long(df)
+        assert out["close"].tolist() == [912.85, 931.2]
+        assert out["spot"].tolist() == [910.0, 930.0]
+        assert out["lot_size"].tolist() == [1200, 1200]
+        assert (out["close"] * out["lot_size"]).iloc[0] == pytest.approx(1825.7 * 600)
+        assert out["volume"].tolist() == [5, 6], "contracts do not split"
+
+    def test_two_splits_compound(self, monkeypatch):
+        monkeypatch.setitem(U.PRICE_FACTORS, "INFY",
+                            ((date(2026, 11, 27), 2.0), (date(2026, 12, 1), 5.0)))
+        out = U.apply_wide(pd.DataFrame({"INFY": [1000.0, 500.0, 500.0, 100.0]},
+                                        index=self.IDX))
+        assert out["INFY"].tolist() == [100.0] * 4
+
+    def test_a_future_ex_date_changes_nothing_yet(self, monkeypatch):
+        # Until that morning live quotes are in the old unit. Restating early
+        # would put the whole seeded spread at the wrong level in a LIVE book.
+        ex = date.today() + timedelta(days=1)
+        monkeypatch.setitem(U.PRICE_FACTORS, "INFY", ((ex, 2.0),))
+        out = U.apply_wide(pd.DataFrame({"INFY": [100.0] * 4}, index=self.IDX))
+        assert out["INFY"].tolist() == [100.0] * 4
+        assert U.price_factors("INFY", today=ex) == ((ex, 2.0),)
+
+    def test_an_unlisted_split_is_named_and_a_real_crash_is_not(self, caplog):
+        # INDUSINDBK really did fall to 0.73x in a day (2025-03-11).
+        panel = pd.DataFrame({"NEWSPLIT": [100.0, 100.0, 66.0, 66.0],
+                              "INDUSINDBK": [900.0, 900.0, 655.0, 660.0]},
+                             index=self.IDX)
+        with caplog.at_level(logging.WARNING):
+            assert U.warn_suspected_splits(panel, "test") == ["NEWSPLIT"]
+        assert "PRICE_FACTORS" in caplog.text
 
 
 class TestDemergerCutsHistory:

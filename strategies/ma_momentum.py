@@ -38,7 +38,10 @@ logger = logging.getLogger(__name__)
 COST_PER_UNIT_POINTS = 2.5
 TICK_SIZE = 1.0
 # ₹/point/lot of the front-month future. 1 lot, matching the paper A/B.
-LOT_SIZE = {"NIFTY": 75, "BANKNIFTY": 15}
+# NSE lots since the January 2026 series. This read 75 / 15 until 2026-12-26;
+# ₹ booked before that stays at the old lots (IntradayTrendStrategy.rebase_lot),
+# so ₹ totals span two lot bases. Points are unaffected.
+LOT_SIZE = {"NIFTY": 65, "BANKNIFTY": 30}
 SYMBOLS = ("NIFTY", "BANKNIFTY")
 
 # Frozen from data_cache/kalman_trend_runner_state.json, refit_at 2026-07-15.
@@ -161,7 +164,7 @@ def reassert_frozen(book: IntradayTrendStrategy, symbol: str) -> bool:
             setattr(book, attr, p[attr])
             changed = True
     book.cost_per_unit = COST_PER_UNIT_POINTS
-    book.lot_size = LOT_SIZE[symbol]
+    book.rebase_lot(LOT_SIZE[symbol])
     if book._closes is not None:
         book._closes = type(book._closes)(book._closes, maxlen=int(book.long))
         if len(book._closes) < int(book.long):

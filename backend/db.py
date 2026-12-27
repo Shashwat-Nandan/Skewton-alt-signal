@@ -584,6 +584,24 @@ def update_equity_position_mtm(
     )
 
 
+def restate_position(table: str, row: Dict[str, Any]) -> None:
+    """Write back an open position restated for a split. One UPDATE, so the note
+    in `rationale` that marks it done cannot land without the numbers."""
+    if table not in ("equity_positions", "delivery_positions"):
+        raise ValueError(f"unexpected table {table!r}")
+    get_conn().execute(
+        f"""
+        UPDATE {table}
+           SET entry_px = ?, qty = ?, initial_sl = ?, current_sl = ?, target = ?,
+               atr_at_entry = ?, last_mtm_px = ?, high_watermark = ?, rationale = ?
+         WHERE id = ? AND status = 'OPEN'
+        """,
+        (row["entry_px"], row["qty"], row["initial_sl"], row["current_sl"],
+         row["target"], row["atr_at_entry"], row["last_mtm_px"],
+         row["high_watermark"], row["rationale"], row["id"]),
+    )
+
+
 def close_equity_position(
     position_id: int,
     exit_dt: str,

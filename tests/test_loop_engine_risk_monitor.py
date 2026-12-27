@@ -204,3 +204,13 @@ def test_threshold_is_actually_parsed_from_skill_not_default(tmp_path):
 
 def test_committed_skill_threshold_parses():
     assert rm.RiskConfig.from_skill("kalman_trend").kill_switch_drawdown_rupees == 20000.0
+
+
+def test_equity_includes_rupees_booked_at_an_earlier_lot(tmp_path):
+    """After a lot correction the runner keeps old ₹ in rupees_offset. Points x
+    new lot alone would halve or double equity overnight and trip, or mask, the
+    drawdown kill switch on a day with no trades."""
+    state = tmp_path / "runner.json"
+    book = {"realized_points": 100, "lot_size": 30, "rupees_offset": -1500.0}
+    state.write_text(json.dumps({"instruments": [{"symbol": "BANKNIFTY", "ma": book}]}))
+    assert rm.read_book_equities(state) == {"BANKNIFTY:ma": 1500.0}

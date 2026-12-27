@@ -722,3 +722,18 @@ def test_exposure_cap_is_inert_by_default():
     an operator decision."""
     strat, _, _, _ = _same_side_strategy(-3.0)
     assert len(strat.scan_and_propose()) == 2
+
+
+def test_a_filter_that_predates_a_split_opens_nothing_and_says_so_in_the_file():
+    """With the real strategy: a z well outside the band, refused, and the mark
+    survives the state file."""
+    s, quotes = _make()
+    s.adf_gate_p, s.max_entry_z = 0.0, 50.0
+    quotes["PA_FUT"], quotes["PB_FUT"] = _push_z(s, -(s.entry_z + 1.0))
+    s._build_entry_proposals = lambda *a: ["entry"]
+    assert s.scan_and_propose() == ["entry"]
+    s._filter_predates_split = True
+    assert s.scan_and_propose() == []
+    again, _ = _make()
+    again.restore_state(s.serialize_state())
+    assert again._filter_predates_split is True

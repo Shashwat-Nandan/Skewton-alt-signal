@@ -41,6 +41,7 @@ from typing import Iterable, List
 import pandas as pd
 
 from core.data_cache_io import find_tables, read_table
+from core.universe import adjust_splits, archive_names, canonical
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,8 @@ def load_total_oi(
     month inherits the bulk of open positions, producing apparent
     "long buildups" of 200-500 % that are pure plumbing artifacts.
 
-    OI unit: **contracts** (lessons.md: unit-bearing fields declare units).
+    OI unit: **shares** (TECHM 2026-11-30: lot 600 -> 1200, OpnIntrst 16.0M ->
+    31.3M). Lessons.md: unit-bearing fields declare units.
     Returns an empty frame if the archive is empty.
     """
     files = find_tables(raw_dir, "bhavcopy_fo_*")
@@ -75,7 +77,7 @@ def load_total_oi(
         logger.warning("No F&O bhavcopy files in %s — OI gate will be neutral", raw_dir)
         return pd.DataFrame(columns=["date", "symbol", "close", "oi"])
 
-    universe_set = {s.upper() for s in universe}
+    universe_set = archive_names(s.upper() for s in universe)
 
     # Short-circuit: scan the most recent file's STF universe. If our
     # universe has zero overlap (typical in tests with synthetic symbols),
@@ -115,7 +117,11 @@ def load_total_oi(
         "TradDt": "date", "TckrSymb": "symbol",
         "ClsPric": "close", "OpnIntrst": "oi",
     })
+    out["symbol"] = out["symbol"].map(canonical)
     out["date"] = pd.to_datetime(out["date"])
+    # A split halves the price and doubles the share count: read raw, that is a
+    # SHORT_BUILDUP, which vetoes the entry.
+    out = adjust_splits(out, ("close",), ("oi",))
     out = out.sort_values(["symbol", "date"]).reset_index(drop=True)
     return out
 

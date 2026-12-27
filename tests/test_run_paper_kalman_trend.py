@@ -33,7 +33,7 @@ def test_bar_aggregator_rolls_on_boundary():
 def test_build_books_sets_lot_size_and_engines():
     b = r.build_books("NIFTY", KAL, MA)
     assert b.kalman.signal_kind == "kalman" and b.ma.signal_kind == "ma"
-    assert b.kalman.lot_size == 75 and b.ma.lot_size == 75   # NIFTY lot
+    assert b.kalman.lot_size == 65 and b.ma.lot_size == 65   # NIFTY lot
 
 
 def test_build_books_applies_transaction_cost():
@@ -118,13 +118,13 @@ def test_eod_report_totals_and_delta():
     rt = 2 * r.COST_PER_UNIT_POINTS
     # give the kalman book a +10pt gross trade and the MA book a -4pt gross trade
     b.kalman.pos, b.kalman.entry_price = 1, 100.0
-    b.kalman.force_close(110.0)               # (10 - rt) pts × 75
+    b.kalman.force_close(110.0)               # (10 - rt) pts × 65
     b.ma.pos, b.ma.entry_price = 1, 100.0
-    b.ma.force_close(96.0)                     # (-4 - rt) pts × 75
+    b.ma.force_close(96.0)                     # (-4 - rt) pts × 65
     rep = r.eod_report([b], date(2026, 6, 27))
-    assert rep["total_kalman_rupees"] == round((10 - rt) * 75, 2)
-    assert rep["total_ma_rupees"] == round((-4 - rt) * 75, 2)
-    assert rep["kalman_minus_ma_rupees"] == round((14) * 75, 2)  # cost cancels in the delta
+    assert rep["total_kalman_rupees"] == round((10 - rt) * 65, 2)
+    assert rep["total_ma_rupees"] == round((-4 - rt) * 65, 2)
+    assert rep["kalman_minus_ma_rupees"] == round((14) * 65, 2)  # cost cancels in the delta
     assert rep["instruments"][0]["symbol"] == "NIFTY"
 
 
@@ -142,8 +142,8 @@ def test_eod_report_carries_session_trades():
     assert len(kb["session_trades"]) == 1
     t = kb["session_trades"][0]
     assert t["side"] == 1 and t["reason"] == "force_close"
-    assert kb["session_realized_rupees"] == round((10 - rt) * 75, 2)
-    assert t["pnl_rupees"] == round((10 - rt) * 75, 2)
+    assert kb["session_realized_rupees"] == round((10 - rt) * 65, 2)
+    assert t["pnl_rupees"] == round((10 - rt) * 65, 2)
     assert rep["instruments"][0]["ma"]["session_trades"] == []   # MA had no fills
 
 

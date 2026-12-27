@@ -40,7 +40,7 @@ DATA_CACHE = Path("data_cache")
 STATE_PATH = DATA_CACHE / "kalman_trend_runner_state.json"
 SILENT_FAIL_PATH = DATA_CACHE / "SILENT_FAIL_kalman_trend"
 SYMBOLS = ["NIFTY", "BANKNIFTY"]
-LOT_SIZE = {"NIFTY": 75, "BANKNIFTY": 15}   # ₹/point/lot (front-month future)
+LOT_SIZE = {"NIFTY": 65, "BANKNIFTY": 30}   # ₹/point/lot (front-month future)
 BAR_SECONDS = 300                            # 5-min signal bars
 # Per-side transaction cost in price POINTS, charged round-trip (`_close`
 # subtracts 2×). Mirrors research/backtest_kalman_trend.py's `--cost` default (2.5) so the
@@ -379,6 +379,9 @@ def main() -> int:  # pragma: no cover
             # Re-assert cost: a book serialized before #77 carries cost_per_unit=0.0
             # and restore() faithfully preserves it, so override to the current cost.
             b.set_cost(COST_PER_UNIT_POINTS)
+            # Same for the lot: books serialized before 2026-12-26 carry 75 / 15.
+            for book in (b.kalman, b.ma):
+                book.rebase_lot(LOT_SIZE[sym])
             # Same class of staleness for the PARAMS (#121): restore() preserves
             # whatever was serialized, so a book fitted before the flatten-aware
             # fit would trade mis-fit params forever and the #121 fix would never

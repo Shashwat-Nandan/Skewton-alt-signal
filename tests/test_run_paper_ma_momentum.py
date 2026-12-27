@@ -28,8 +28,8 @@ def test_eod_report_is_what_the_scoreboard_reads():
     assert rep["system"] == "ma_momentum"
     assert "total_rupees" in rep and "date" in rep
     assert "NO-GO" in rep["note"]
-    # +10 pts × 75 lot − 2 × 2.5 cost × 75
-    assert rep["total_rupees"] == pytest.approx((10 - 5) * 75)
+    # +10 pts × 65 lot − 2 × 2.5 cost × 65
+    assert rep["total_rupees"] == pytest.approx((10 - 5) * 65)
     assert rep["n_trades"] == 1
     assert rep["instruments"][0]["ma"]["n_trades"] == 1
 
@@ -63,7 +63,7 @@ def test_session_pnl_includes_open_mtm():
     book.on_session_start()
     inst = r.InstrumentBook(symbol="NIFTY", book=book)
     pnl = r.session_pnl_rupees([inst], {"NIFTY": 90.0})
-    assert pnl == pytest.approx(1 * (90.0 - 100.0) * 75)
+    assert pnl == pytest.approx(1 * (90.0 - 100.0) * 65)
 
 
 def test_bar_aggregator_still_rolls_on_300s():
@@ -148,8 +148,8 @@ def test_stop_overshoot_is_recorded_against_the_level_fill():
     assert inst.n_stop_fills == 1
     assert inst.stop_overshoot_points == pytest.approx(40.0)
     rep = r.eod_report([inst], date(2026, 9, 1))
-    # 40 pts × 15 lot of unrecorded slippage
-    assert rep["stop_overshoot_rupees"] == pytest.approx(40.0 * 15)
+    # 40 pts × 30 lot of unrecorded slippage
+    assert rep["stop_overshoot_rupees"] == pytest.approx(40.0 * 30)
     assert rep["n_stop_fills"] == 1
     # the pre-registered headline number is NOT silently restated
     assert rep["total_rupees"] == pytest.approx(book.realized_rupees())
@@ -190,7 +190,7 @@ def test_eod_carries_a_symbol_the_runner_could_not_load(tmp_path, monkeypatch):
     # BANKNIFTY has history but fails to load today.
     bn = mm.build_book("BANKNIFTY")
     bn.pos, bn.entry_price = 1, 57000.0
-    bn.force_close(57100.0)                       # +100 pts × 15 − costs
+    bn.force_close(57100.0)                       # +100 pts × 30 − costs
     carried_rupees = bn.realized_rupees()
     carry = {"BANKNIFTY": r.InstrumentBook(
         symbol="BANKNIFTY", book=bn, tradingsymbol="BANKNIFTY26SEPFUT").serialize()}
@@ -357,3 +357,54 @@ class TestEntryGateLatch:
         blob = self._write(tmp_path, {"evaluated": 0, "allowed": False,
                                       "halted": False, "reasons": set()})
         assert blob["entries_halted"] is True
+
+
+def _state_written_with_the_old_lot():
+    """What the runner's state file held before 2026-12-26: BANKNIFTY at lot 15,
+    no offset fields."""
+    book = mm.build_book("BANKNIFTY")
+    book.lot_size = 15
+    book.pos, book.entry_price = 1, 57000.0
+    book.force_close(57105.0)                       # +105 − 5 cost = +100 pts
+    blob = r.InstrumentBook(symbol="BANKNIFTY", book=book,
+                            stop_overshoot_points=8.0, n_stop_fills=1).serialize()
+    del blob["book"]["rupees_offset"], blob["stop_overshoot_rupees_offset"]
+    return blob
+
+
+def test_lot_correction_does_not_print_a_pnl_jump():
+    """total_rupees is cumulative and the scoreboard scores its change. If the
+    corrected lot revalued old trades, the changeover day would show a P&L no
+    trade made, and the two-losing-months rule could PARK or save the book on
+    it. Old ₹ stays; new trades earn at the true lot."""
+    blob = _state_written_with_the_old_lot()
+    inst = r.InstrumentBook.restore(blob)
+    assert inst.book.lot_size == 30
+    rep = r.eod_report([inst], date(2026, 12, 28))
+    assert rep["total_rupees"] == pytest.approx(100 * 15)
+    assert rep["stop_overshoot_rupees"] == pytest.approx(8 * 15)
+
+    inst.on_session_start()
+    inst.book.pos, inst.book.entry_price = 1, 57000.0
+    inst.book.force_close(57015.0)                  # +10 pts net
+    rep = r.eod_report([inst], date(2026, 12, 29))
+    assert rep["total_rupees"] == pytest.approx(100 * 15 + 10 * 30)
+
+
+def test_lot_correction_is_applied_once_across_restarts():
+    """The runner restores its state every morning. An offset re-added on each
+    restore would drift the total a little every day."""
+    inst = r.InstrumentBook.restore(_state_written_with_the_old_lot())
+    for _ in range(3):
+        inst = r.InstrumentBook.restore(inst.serialize())
+    assert inst.book.realized_rupees() == pytest.approx(100 * 15)
+    assert inst.stop_overshoot_rupees == pytest.approx(8 * 15)
+
+
+def test_carried_row_agrees_with_the_restored_book_after_a_lot_correction():
+    """_carried_entry rebuilds the total without the strategy. If it ignored the
+    offset, a day the symbol failed to load would print a jump and back."""
+    blob = r.InstrumentBook.restore(_state_written_with_the_old_lot()).serialize()
+    row = r._carried_entry(blob)
+    assert row["ma"]["realized_rupees"] == pytest.approx(100 * 15)
+    assert row["stop_overshoot_rupees"] == pytest.approx(8 * 15)

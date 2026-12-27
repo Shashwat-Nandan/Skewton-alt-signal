@@ -33,12 +33,19 @@ from typing import Iterable, List, Optional
 import pandas as pd
 
 from core.data_cache_io import find_tables, read_table
+from core.universe import (
+    adjust_splits, archive_names, canonical, cut_history, retired_names,
+    warn_suspected_splits,
+)
 
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path("./data_cache")
 EQ_CACHE_DIR = CACHE_DIR / "equity_ohlcv"
 RAW_FO_DIR = CACHE_DIR / "bhavcopy_raw"
+
+PRICE_COLS = ("open", "high", "low", "close")
+SPLIT_CHECK_SESSIONS = 30      # an old crash need not be reported on every run
 
 CANONICAL_COLS = ["date", "symbol", "open", "high", "low", "close", "volume"]
 
@@ -53,17 +60,33 @@ def load_universe(path: Path = CACHE_DIR / "nifty200.csv") -> List[str]:
     df = pd.read_csv(path)
     if "symbol" not in df.columns:
         raise ValueError(f"{path} must have a 'symbol' column")
-    return sorted({str(s).strip().upper() for s in df["symbol"] if str(s).strip()})
+    return sorted({canonical(str(s).strip().upper()) for s in df["symbol"] if str(s).strip()})
 
 
 def _load_eq_cache(symbol: str) -> Optional[pd.DataFrame]:
-    """Load a single per-symbol cache table; return None if absent."""
-    try:
-        df = read_table(EQ_CACHE_DIR / f"{symbol}.parquet", parse_dates=["date"])
-    except FileNotFoundError:
+    """Load a symbol's cache table, joined to the tables under its earlier
+    tickers; return None if there is none.
+
+    The tables hold prices as NSE printed them that day. They are restated for
+    splits here, on read, so a table never depends on when it was written."""
+    frames = []
+    for name in retired_names(symbol) + [symbol]:
+        try:
+            frames.append(read_table(EQ_CACHE_DIR / f"{name}.parquet", parse_dates=["date"]))
+        except FileNotFoundError:
+            continue
+    if not frames:
         return None
+    df = frames[0]
+    if len(frames) > 1:
+        df = (pd.concat(frames, ignore_index=True)
+                .drop_duplicates(subset=["date"], keep="last")
+                .sort_values("date").reset_index(drop=True))
     df["symbol"] = symbol
-    return df[CANONICAL_COLS]
+    df = cut_history(adjust_splits(df[CANONICAL_COLS], PRICE_COLS, ("volume",)))
+    recent = df.set_index("date")[["close"]].iloc[-SPLIT_CHECK_SESSIONS:]
+    warn_suspected_splits(recent.rename(columns={"close": symbol}), "equity cache", log=logger)
+    return df
 
 
 def _load_stf_proxy(
@@ -90,7 +113,7 @@ def _load_stf_proxy(
             f"market_data/fetch_bhavcopy_eq.py (EQ) first."
         )
 
-    universe_set = set(universe)
+    universe_set = archive_names(universe)
     rows: List[pd.DataFrame] = []
     for f in files:
         df = read_table(
@@ -116,6 +139,7 @@ def _load_stf_proxy(
         raise RuntimeError(f"No STF rows in {raw_dir} match universe of {len(universe)} names")
 
     long = pd.concat(rows, ignore_index=True)
+    long["TckrSymb"] = long["TckrSymb"].map(canonical)
     long["volume"] = long["TtlTradgVol"].astype(float) * long["NewBrdLotQty"].astype(float)  # share-equivalent
     out = long.rename(columns={
         "TradDt": "date", "TckrSymb": "symbol",
@@ -124,14 +148,14 @@ def _load_stf_proxy(
     out["date"] = pd.to_datetime(out["date"])
     out = out.sort_values(["symbol", "date"]).reset_index(drop=True)
 
-    # Corporate-action filter (proxy data only — STF is not adjusted for
-    # splits/bonuses). Drop ANY symbol that has a single-bar move > 30 %.
+    out = cut_history(adjust_splits(out, PRICE_COLS, ("volume",)))
+
+    # Corporate-action filter for a split core.universe does not list yet
+    # (proxy data only). Drop ANY symbol that has a single-bar move > 30 %.
     # That's the dividend-asymmetry lesson applied to the discontinuity
     # case: rather than try to detect-and-adjust we drop the symbol from
     # the universe for the whole panel, which keeps indicators clean and
-    # backtest exits realistic. Operators on the VPS can run
-    # ``market_data/fetch_bhavcopy_eq.py`` to populate split-adjusted EQ caches and
-    # bypass this filter (source="cache" path doesn't go through here).
+    # backtest exits realistic. source="cache" does not go through here.
     out["_pct_chg"] = out.groupby("symbol")["close"].pct_change().abs()
     bad_syms = sorted(out.loc[out["_pct_chg"] > 0.30, "symbol"].unique().tolist())
     if bad_syms:
@@ -171,7 +195,7 @@ def load_equity_panel(
     """
     if universe is None:
         universe = load_universe()
-    universe = sorted({s.upper() for s in universe})
+    universe = sorted({canonical(s.upper()) for s in universe})
 
     if source not in {"cache", "stf", "auto"}:
         raise ValueError(f"source must be cache|stf|auto, got {source!r}")

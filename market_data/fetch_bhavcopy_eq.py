@@ -37,6 +37,7 @@ import pandas as pd
 import requests
 
 from core.data_cache_io import read_table, table_exists, write_table
+from core.universe import archive_names, canonical
 
 logger = logging.getLogger(__name__)
 
@@ -142,9 +143,10 @@ def _parse_eq_day(df: pd.DataFrame, date: datetime, universe: Set[str]) -> pd.Da
     missing = required - set(df.columns)
     if missing:
         raise ValueError(f"UDiFF CM file missing columns: {missing}")
-    df = df[(df["SctySrs"] == "EQ") & (df["TckrSymb"].isin(universe))].copy()
+    df = df[(df["SctySrs"] == "EQ") & (df["TckrSymb"].isin(archive_names(universe)))].copy()
     if df.empty:
         return df
+    df["TckrSymb"] = df["TckrSymb"].map(canonical)
     out = df.rename(columns={
         "TckrSymb": "symbol",
         "OpnPric": "open", "HghPric": "high", "LwPric": "low", "ClsPric": "close",

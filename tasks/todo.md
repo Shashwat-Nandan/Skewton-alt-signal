@@ -1,3 +1,71 @@
+# Review of PR #39 — 2026-12-27
+
+Checked on the host: 27 of 27 splits match NSE's F&O lot changes, none missing;
+the live persistent screen gives the same 8 pairs with and without the PR.
+Fixed:
+- [x] Live pairs: a split read as a hedge-ratio refit and released the post-STOP
+      block with the spread still out. The frozen baseline is restated once.
+- [x] Kalman: a filter that predates a split is marked in the state file; no
+      entry on it once flat, reseeded at the next start; the regime gate is
+      recomputed from the fresh seed; a held, never-stepped pair is reported.
+- [x] Swing / delivery: two open rows that meet under one new ticker: the second
+      is reported as unmanaged and the run exits 1.
+
+# Index lots and stock splits — 2026-12-26
+
+Owner request: check tickers and lot sizes, then fix what was wrong.
+
+Checked against NSE fo_mktlots.csv, the 2026-12-24 F&O bhavcopy and Kite's
+instrument master: all 57 stock tickers in use are live and the three sources
+agree on every lot. Live stock lots come from the broker master, so they are right.
+
+- [x] `ma_momentum` / `kalman_trend` lots 75 / 15 -> 65 / 30 (NSE, January 2026
+      series). ₹ already booked stays as booked (`rebase_lot`); trades from the
+      first session after deploy use the new lot. **₹ totals span two lot bases:
+      compare points, not ₹, across the change.** Each sidecar row now carries
+      `lot_size`, so the first file showing 65 / 30 marks the seam.
+- [x] ma_momentum logs CRITICAL when the instrument master disagrees with LOT_SIZE.
+- [x] Synthetic backtest defaults: BANKNIFTY 30, FINNIFTY 60.
+- [x] `core.universe.PRICE_FACTORS`: ten splits/bonuses since May 2024, applied
+      in `load_front_month_panel` and `load_stf_panel`. Factors are NSE's own lot
+      ratios across each ex-date.
+- [x] A one-session fall below 0.70x that is not listed logs a WARNING.
+- [x] 5-min Kalman research leaves out a table that starts before a split.
+- [x] Code review of the above (2026-12-27), two regressions fixed:
+      - Ex-date morning: a hedge ratio screened before the split no longer opens
+        a trade (`block_entries_after_split`, until the next screen). A position
+        held through a split is paged CRITICAL and never rewritten; live, the
+        broker reconcile then refuses to start.
+      - Replays restate the lot when the newest bhavcopy predates the split.
+      - Kalman pairs: a flat pair's saved filter from before a split is reseeded.
+- [x] Ticker renames (owner request 2026-12-27): ICICIPRULI -> ICICILIFE and five
+      more in `SYMBOL_ALIASES`, read through by the equity, delivery, futures
+      proxy, OI, ATM-IV and results-calendar loaders and both daily fetchers.
+      `reconcile_universe` now checks NSE's symbolchange.csv weekly.
+- [x] Equity books (owner request 2026-12-27). `equity_ohlcv/` is raw bhavcopy, not
+      split-adjusted as its comments said; swing, buy-on-gap and delivery read
+      TECHM's bonus as a 49% fall. Now restated on read, with volume, delivery
+      quantity and open interest restated the other way.
+      - `PRICE_FACTORS` covers every F&O stock from 2022-01. Over 281 stocks and
+        1,228 sessions, one-day falls below 0.70x go from 76 to 3: PEL and
+        TATAMOTORS demergers, and POLICYBZR, a real crash.
+      - VEDL, ABFRL and SIEMENS demerged: `HISTORY_START`, not a factor. VEDL
+        therefore has too little history for the 200-day average until ~Feb 2027.
+      - A held swing or delivery position is restated in dashboard.db (paper
+        books: quantity up, prices down, rupee risk unchanged), once, and noted
+        in its rationale.
+- [x] Calendars held through a split are reported CRITICAL in the arbitrage log.
+      No Telegram page: that runner has none.
+- [ ] A swing or delivery position held through a DEMERGER is still stopped out
+      at the lower price. There is no factor for one; not handled.
+- [ ] Swing, buy-on-gap and delivery backtests before this date read splits as
+      crashes. Not re-run.
+- [ ] Owner: did any pair or calendar hold TECHM over 2026-11-27 -> 11-30? Saved
+      legs keep the old lot and entry price, so their P&L would be wrong.
+- [ ] Owner: `NIFTY_50` differs from the index by 7 names each way. Not changed.
+- [ ] Pair backtest results that span a split predate this fix. Not re-run.
+      The §6.3 ₹ figures in docs/research were computed at lots 75 / 15.
+
 # NSE 2027 holidays — 2026-12-24
 
 - [x] Ten closed weekdays from circular NSE/FAOP/78112 (2026-12-22), read from
