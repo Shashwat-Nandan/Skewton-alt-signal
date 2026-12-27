@@ -153,6 +153,13 @@ def _load_open_positions_into_strategy(strategy, log: logging.Logger) -> tuple[i
             pos.last_mtm_px = float(r["last_mtm_px"] or pos.entry_px)
             if r["last_mtm_dt"]:
                 pos.last_mtm_dt = pd.Timestamp(r["last_mtm_dt"])
+            if pos.symbol in strategy.positions:
+                n_bad += 1
+                log.error(
+                    "OPEN delivery_positions row id=%s (%s) is a second position in "
+                    "%s after its ticker change — it is UNMANAGED (no exits/MTM). "
+                    "Close or merge the row in the DB.", r["id"], r["symbol"], pos.symbol)
+                continue
             strategy.positions[pos.symbol] = pos
             strategy._db_id_by_symbol = getattr(strategy, "_db_id_by_symbol", {})
             strategy._db_id_by_symbol[pos.symbol] = int(r["id"])

@@ -40,6 +40,7 @@ import pandas as pd
 
 from core.broker.errors import BrokerTokenError
 from core.trade_proposer import TradeProposal
+from core.universe import price_factors, splits_after
 
 from .base import BaseStrategy, ExecutionMode, OrderValidationError, validate_order
 
@@ -276,6 +277,9 @@ class PairState:
     stop_rearm_mean: Optional[float] = None
     stop_rearm_std: Optional[float] = None
     stop_rearm_beta: Optional[float] = None
+    # The price unit the three values above are in: that of this date. None =
+    # the day of the stop (last_exit_time). Set when a split restates them.
+    stop_rearm_as_of: Optional[date] = None
     # M-S3: consecutive-tick count for the mean-revert exit debounce.
     # Single noisy tick at |z| <= exit_z used to fire MEAN_REVERT
     # immediately. Counter increments per qualifying tick, fires the
@@ -641,6 +645,7 @@ class PairTradingStrategy(BaseStrategy):
             self.state.stop_rearm_mean = None
             self.state.stop_rearm_std = None
             self.state.stop_rearm_beta = None
+            self.state.stop_rearm_as_of = None
 
         # Hard ceiling: past max_entry_z is a regime break, not a deep
         # mean-reversion signal. Refuse rather than enter with an ever-wider
@@ -861,6 +866,8 @@ class PairTradingStrategy(BaseStrategy):
         if not self.state.legs and not is_entry_batch:
             self._record_close()
             self.state.position = "FLAT"
+            held_through_split = bool(self.state.entry_time and splits_after(
+                (self.symbol_a, self.symbol_b), self.state.entry_time.date()))
             self.state.entry_time = None
             self.state.entry_z = 0.0
             self.state.entry_spread = 0.0
@@ -879,7 +886,10 @@ class PairTradingStrategy(BaseStrategy):
             # re-entry gate and freeze the baseline it will be judged against.
             if self._pending_exit_reason == "STOP":
                 self.state.stop_rearm_pending = True
-                stats = self._rolling_window_stats()
+                self.state.stop_rearm_as_of = None
+                # Opened before a split: β is in the old unit and the window in
+                # the new one, so their spread is no baseline. Use the fallback.
+                stats = None if held_through_split else self._rolling_window_stats()
                 if stats is not None:
                     self.state.stop_rearm_mean, self.state.stop_rearm_std = stats
                     self.state.stop_rearm_beta = self.hedge_ratio
@@ -1087,6 +1097,8 @@ class PairTradingStrategy(BaseStrategy):
                 "stop_rearm_mean": self.state.stop_rearm_mean,
                 "stop_rearm_std": self.state.stop_rearm_std,
                 "stop_rearm_beta": self.state.stop_rearm_beta,
+                "stop_rearm_as_of": (self.state.stop_rearm_as_of.isoformat()
+                                     if self.state.stop_rearm_as_of else None),
                 # Issue #90: signal correlation id for the open position.
                 # Older state files restore this as None (bootstrap path).
                 "position_group_id": self.state.position_group_id,
@@ -1181,6 +1193,9 @@ class PairTradingStrategy(BaseStrategy):
         self.state.stop_rearm_mean = _opt_float("stop_rearm_mean")
         self.state.stop_rearm_std = _opt_float("stop_rearm_std")
         self.state.stop_rearm_beta = _opt_float("stop_rearm_beta")
+        as_of = state_blob.get("stop_rearm_as_of")
+        self.state.stop_rearm_as_of = date.fromisoformat(as_of) if as_of else None
+        self._restate_stop_baseline()
         # M-S3: backwards-compat — older state files don't carry the streak.
         self.state.mean_revert_streak = int(state_blob.get("mean_revert_streak") or 0)
         # M-S4: backwards-compat — older state files don't carry per-trade
@@ -1599,6 +1614,37 @@ class PairTradingStrategy(BaseStrategy):
     # longer describes the same series and the latch cannot be evaluated
     # against it. Observed drift across a normal re-screen is ~3%.
     STOP_REARM_BETA_TOLERANCE = 0.10
+
+    def _restate_stop_baseline(self) -> None:
+        """Carry the frozen stop baseline across a split of either leg.
+
+        The spread is A − β·B. Dividing A's price by f divides the spread and β
+        by f; dividing B's by f multiplies β by f and leaves the spread alone.
+        Without this the re-screened β is off by f, reads as a refit, and
+        _stop_rearm_cleared_by releases a pair whose spread never came back."""
+        st = self.state
+        since = st.stop_rearm_as_of or (
+            st.last_exit_time.date() if st.last_exit_time else None)
+        if (not st.stop_rearm_pending or since is None or st.stop_rearm_mean is None
+                or not st.stop_rearm_std or not st.stop_rearm_beta):
+            return
+        done = []
+        for ex, f in price_factors(self.symbol_a):
+            if ex > since:
+                st.stop_rearm_mean /= f
+                st.stop_rearm_std /= f
+                st.stop_rearm_beta /= f
+                done.append((ex, self.symbol_a, f))
+        for ex, f in price_factors(self.symbol_b):
+            if ex > since:
+                st.stop_rearm_beta *= f
+                done.append((ex, self.symbol_b, f))
+        if done:
+            st.stop_rearm_as_of = max(done)[0]
+            logger.warning(
+                "[%s/%s] post-STOP baseline restated for %s; still no re-entry until "
+                "the spread returns to the band.", self.symbol_a, self.symbol_b,
+                ", ".join(f"{s} x{f:g} on {ex}" for ex, s, f in done))
 
     def _stop_rearm_cleared_by(self, spread: float,
                                live_z: float) -> Tuple[bool, str]:

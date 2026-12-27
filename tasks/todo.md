@@ -1,3 +1,16 @@
+# Review of PR #39 — 2026-12-27
+
+Checked on the host: 27 of 27 splits match NSE's F&O lot changes, none missing;
+the live persistent screen gives the same 8 pairs with and without the PR.
+Fixed:
+- [x] Live pairs: a split read as a hedge-ratio refit and released the post-STOP
+      block with the spread still out. The frozen baseline is restated once.
+- [x] Kalman: a filter that predates a split is marked in the state file; no
+      entry on it once flat, reseeded at the next start; the regime gate is
+      recomputed from the fresh seed; a held, never-stepped pair is reported.
+- [x] Swing / delivery: two open rows that meet under one new ticker: the second
+      is reported as unmanaged and the run exits 1.
+
 # Index lots and stock splits — 2026-12-26
 
 Owner request: check tickers and lot sizes, then fix what was wrong.

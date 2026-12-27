@@ -206,6 +206,10 @@ class KalmanPairStrategy(BaseStrategy):
         # _refresh_regime_adf() below, which now reads it. None = fresh seed
         # (never stepped) → exempt from the staleness check.
         self._last_step_date: Optional[date] = None
+        # The filter was fitted before a split of either leg and has since read
+        # the new price unit as a jump. Saved with the book: the step date alone
+        # cannot say so once the filter has been stepped past the ex-date.
+        self._filter_predates_split = False
         # Cached ADF p-value of the recent raw-residual window (refreshed daily in
         # step_daily_close; computed once here so the gate works from day one).
         self._last_adf_p: Optional[float] = None
@@ -481,6 +485,10 @@ class KalmanPairStrategy(BaseStrategy):
     # ──────────────────────────────────────────────────────────────────
     def scan_and_propose(self) -> List[TradeProposal]:
         if self.state.position != "FLAT":
+            return []
+        if self._filter_predates_split:
+            logger.info("[%s/%s] entry skipped: the filter predates a split; it is "
+                        "seeded afresh at the next start.", self.symbol_a, self.symbol_b)
             return []
         spread, prices = self._observe_spread()
         z = self._z_score(spread)
@@ -1009,6 +1017,7 @@ class KalmanPairStrategy(BaseStrategy):
             "gamma_today": self._gamma_today,
             "last_step_date": (self._last_step_date.isoformat()
                                if self._last_step_date else None),
+            "filter_predates_split": self._filter_predates_split,
             # Persist the structure risk band so a restart mid-open-position
             # doesn't blank the EOD/dashboard risk envelope for a live position
             # (it's set only at entry, so it can't be recomputed without it).
@@ -1061,6 +1070,7 @@ class KalmanPairStrategy(BaseStrategy):
         lsd = blob.get("last_step_date")
         self._last_step_date = date.fromisoformat(lsd) if lsd else None
         self._last_risk_band = blob.get("last_risk_band")
+        self._filter_predates_split = bool(blob.get("filter_predates_split"))
 
         s = blob["state"]
         self.state = KalmanPairState(

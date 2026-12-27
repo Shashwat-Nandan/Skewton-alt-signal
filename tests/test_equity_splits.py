@@ -150,6 +150,19 @@ class TestHeldPosition:
         s = self._load(kind)
         assert list(s.positions) == ["ICICILIFE"] == list(s._db_id_by_symbol)
 
+    def test_a_second_position_under_the_new_ticker_is_not_lost_quietly(
+            self, tmp_db, kind, caplog):
+        # Bought as ICICIPRULI, then again as ICICILIFE: one slot, two rows.
+        self._insert(kind, symbol="ICICIPRULI", entry_dt="2026-10-20T00:00:00", qty=5)
+        self._insert(kind, symbol="ICICILIFE", entry_dt="2026-11-05T00:00:00", qty=7)
+        s = SimpleNamespace(positions={})
+        got = self._mod(kind)._load_open_positions_into_strategy(s, LOG)
+        assert (got, getattr(s, "n_unmanaged_rows", None)) in ((1, 1), ((1, 1), None))
+        assert "UNMANAGED" in caplog.text
+        # The row it manages and the row it will close must be the same one.
+        rows = {r["id"]: r for r in getattr(db, f"list_{kind}_positions")(status="OPEN")}
+        assert rows[s._db_id_by_symbol["ICICILIFE"]]["qty"] == s.positions["ICICILIFE"].qty
+
 
 def test_restate_refuses_another_table(tmp_db):
     with pytest.raises(ValueError):
