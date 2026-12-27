@@ -41,6 +41,7 @@ from typing import Iterable, List
 import pandas as pd
 
 from core.data_cache_io import find_tables, read_table
+from core.universe import archive_names, canonical
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ def load_total_oi(
         logger.warning("No F&O bhavcopy files in %s — OI gate will be neutral", raw_dir)
         return pd.DataFrame(columns=["date", "symbol", "close", "oi"])
 
-    universe_set = {s.upper() for s in universe}
+    universe_set = archive_names(s.upper() for s in universe)
 
     # Short-circuit: scan the most recent file's STF universe. If our
     # universe has zero overlap (typical in tests with synthetic symbols),
@@ -115,6 +116,7 @@ def load_total_oi(
         "TradDt": "date", "TckrSymb": "symbol",
         "ClsPric": "close", "OpnIntrst": "oi",
     })
+    out["symbol"] = out["symbol"].map(canonical)
     out["date"] = pd.to_datetime(out["date"])
     out = out.sort_values(["symbol", "date"]).reset_index(drop=True)
     return out

@@ -15,6 +15,8 @@ Reports; never gates. Run weekly (deploy/universe-reconcile.timer) or by hand:
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import sys
@@ -26,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.data_cache_io import find_tables, read_table          # noqa: E402
 from core.screen_pairs import NIFTY_50                          # noqa: E402
-from core.universe import SYMBOL_ALIASES, canonical             # noqa: E402
+from core.universe import HISTORY_START, SYMBOL_ALIASES, canonical             # noqa: E402
 from market_data.fetch_bhavcopy import has_fallback_marker      # noqa: E402
 
 logger = logging.getLogger("reconcile_universe")
@@ -48,6 +50,9 @@ MIN_BOARD_SIZE = 100
 # a long weekend plus a holiday is normal. Anything past this is a data-
 # pipeline problem, and the report says so rather than reporting an all-clear.
 MAX_BOARD_AGE_DAYS = 7
+
+SYMBOL_CHANGE_URL = "https://nsearchives.nseindia.com/content/equities/symbolchange.csv"
+ARCHIVE_START = date(2024, 5, 1)      # renames before our archives split nothing
 
 
 def _board_from_file(path: Path) -> Optional[Set[str]]:
@@ -104,6 +109,33 @@ def latest_board(raw_dir: Path = RAW_DIR) -> Tuple[Set[str], str]:
         f"{'; '.join(skipped) or 'none'}). Every recent file looks "
         f"NIFTY_50-filtered — reconciliation would be meaningless."
     )
+
+
+def fetch_symbol_changes() -> List[Tuple[str, str, date]]:
+    """(old, new, effective date) from NSE's list of ticker changes."""
+    import requests
+    resp = requests.get(SYMBOL_CHANGE_URL, timeout=30,
+                        headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    resp.raise_for_status()
+    out = []
+    for row in csv.reader(io.StringIO(resp.content.decode("latin-1"))):
+        try:
+            old, new, day = (c.strip() for c in row[-3:])
+            out.append((old, new, datetime.strptime(day, "%d-%b-%Y").date()))
+        except ValueError:                 # short row or no date
+            continue
+    if not out:
+        raise RuntimeError("no rows parsed from NSE's symbolchange.csv")
+    return out
+
+
+def unhandled_renames(changes: List[Tuple[str, str, date]],
+                      board: Set[str]) -> List[str]:
+    """Ticker changes on the F&O board that core.universe does not know. A new
+    ticker with a HISTORY_START was judged a different company, not a rename."""
+    return sorted(f"{old} -> {new} ({day})" for old, new, day in changes
+                  if day >= ARCHIVE_START and new in board
+                  and old not in SYMBOL_ALIASES and new not in HISTORY_START)
 
 
 def reconcile(universe: Optional[List[str]] = None,
@@ -178,6 +210,22 @@ def main() -> int:
             "RETIRED TICKERS still listed in NIFTY_50 (%d): %s — replace with "
             "the current name; the alias exists for HISTORY, not for the list.",
             len(rep["stale_aliases"]), ", ".join(rep["stale_aliases"]))
+
+    # The board alone cannot show a rename outside NIFTY_50: ICICIPRULI became
+    # ICICILIFE on 2026-10-23 and split two months of history unnoticed.
+    try:
+        rep["unhandled_renames"] = unhandled_renames(
+            fetch_symbol_changes(), latest_board()[0])
+        if rep["unhandled_renames"]:
+            logger.warning(
+                "RENAMED on NSE, unknown to core.universe (%d): %s. Same ISIN: add "
+                "to SYMBOL_ALIASES. Demerger or merger: HISTORY_START.",
+                len(rep["unhandled_renames"]), "; ".join(rep["unhandled_renames"]))
+        else:
+            logger.info("No unhandled ticker renames on the F&O board.")
+    except Exception as e:                                    # noqa: BLE001
+        rep["unhandled_renames"] = None
+        logger.warning("Ticker renames NOT checked this week: %s", e)
 
     if rep["additions"]:
         logger.info(

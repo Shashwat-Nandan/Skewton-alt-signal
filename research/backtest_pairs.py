@@ -40,6 +40,7 @@ from core.screen_pairs import (
     load_front_month_panel,
     screen_pairs,
 )
+from core.universe import price_factors
 from research.engine import MockBroker
 from strategies.pair_trading import (
     DEFAULT_MARGIN_HEADROOM,
@@ -64,7 +65,10 @@ CANDIDATES_PATH = CACHE_DIR / "pair_candidates.csv"
 # ──────────────────────────────────────────────────────────
 
 def load_lot_sizes(symbols: List[str], raw_dir: Path = RAW_DIR) -> Dict[str, int]:
-    """Read STF lot sizes from the most recent bhavcopy day (lots are stable)."""
+    """Read STF lot sizes from the most recent bhavcopy day (lots are stable).
+
+    A split since that day is applied here: the price panels are already in
+    today's unit, and new prices with old lots would shrink the position."""
     files = find_tables(raw_dir, "bhavcopy_fo_*")
     if not files:
         raise RuntimeError(f"No bhavcopy tables in {raw_dir}")
@@ -75,7 +79,13 @@ def load_lot_sizes(symbols: List[str], raw_dir: Path = RAW_DIR) -> Dict[str, int
         dtype={"TckrSymb": str, "FinInstrmTp": str},
     )
     df = df[(df["FinInstrmTp"] == "STF") & (df["TckrSymb"].isin(symbols))]
-    return df.drop_duplicates("TckrSymb").set_index("TckrSymb")["NewBrdLotQty"].astype(int).to_dict()
+    lots = df.drop_duplicates("TckrSymb").set_index("TckrSymb")["NewBrdLotQty"].astype(int).to_dict()
+    asof = pd.to_datetime(Path(latest).stem.removeprefix("bhavcopy_fo_"), format="%Y%m%d").date()
+    for sym in lots:
+        for ex, factor in price_factors(sym):
+            if ex > asof:
+                lots[sym] = round(lots[sym] * factor)
+    return lots
 
 
 def load_stf_expiries(raw_dir: Path = RAW_DIR) -> List[date]:

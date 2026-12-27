@@ -75,6 +75,7 @@ from core.runner_common import (
 )
 from core._state_backup import archive_state_backup, assert_no_orphan_backups
 from core.screen_pairs import load_front_month_panel
+from core.universe import splits_after
 from strategies.kalman_pair_trading import KalmanPairStrategy
 
 HERE = Path(__file__).resolve().parent.parent
@@ -298,7 +299,7 @@ def carry_open_positions(strategies, prior: Dict[str, Dict], panel: pd.DataFrame
             continue
         s = built[0]
         try:
-            s.restore_state(blob)
+            restore_across_split(s, blob, log)
         except Exception as e:
             log.exception("[%s] carry-over restore failed: %s — preserving blob",
                           key, e)
@@ -311,6 +312,40 @@ def carry_open_positions(strategies, prior: Dict[str, Dict], panel: pd.DataFrame
     return carried, orphans
 
 
+# What a fresh seed fits from the panel, and restore_state overwrites.
+_FILTER_ATTRS = ("_filter", "_spread_history", "_raw_spread_history", "_mu_today",
+                 "_gamma_today", "_last_step_date", "_last_risk_band")
+
+
+def restore_across_split(s, blob: Dict, log: logging.Logger) -> None:
+    """restore_state, except that a filter last stepped before a split is not
+    brought back: it is in the old price unit and would read the new one as a
+    jump. The fresh seed, fitted on the restated panel, stays instead.
+
+    A held position keeps its saved filter, lots and entry prices (its exit was
+    defined by them) and is reported for the operator to close."""
+    fresh = {k: getattr(s, k) for k in _FILTER_ATTRS}
+    s.restore_state(blob)
+    if s._last_step_date is None:
+        return
+    splits = splits_after((s.symbol_a, s.symbol_b), s._last_step_date)
+    held = bool(s.state.legs)
+    if held and s.state.entry_time:
+        splits = splits_after((s.symbol_a, s.symbol_b), s.state.entry_time.date())
+    if not splits:
+        return
+    what = ", ".join(f"{sym} on {ex}" for sym, ex in splits)
+    if held:
+        log.critical("[%s/%s] paper position was opened before a split/bonus (%s): "
+                     "its P&L and exit signals are WRONG. Close it by hand.",
+                     s.symbol_a, s.symbol_b, what)
+        return
+    for k, v in fresh.items():
+        setattr(s, k, v)
+    log.warning("[%s/%s] saved filter predates a split/bonus (%s); using the "
+                "fresh seed. P&L history is kept.", s.symbol_a, s.symbol_b, what)
+
+
 def restore_matching(strategies, prior: Dict[str, Dict],
                      log: logging.Logger) -> None:
     """Restore each built strategy's full filter + position state from the prior
@@ -320,7 +355,7 @@ def restore_matching(strategies, prior: Dict[str, Dict],
         if not blob:
             continue
         try:
-            s.restore_state(blob)
+            restore_across_split(s, blob, log)
             log.info("Restored %s/%s (pos=%s, hist=%d)", s.symbol_a, s.symbol_b,
                      s.state.position, len(s._spread_history))
         except Exception as e:

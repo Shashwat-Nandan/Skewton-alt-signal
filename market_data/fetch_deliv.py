@@ -43,6 +43,7 @@ import pandas as pd
 import requests
 
 from core.data_cache_io import read_table, table_exists, write_table
+from core.universe import archive_names, canonical
 from market_data.fetch_bhavcopy_eq import load_holidays, trading_days
 
 logger = logging.getLogger(__name__)
@@ -134,9 +135,10 @@ def _parse_deliv_day(df: pd.DataFrame, date: datetime, universe: Set[str]) -> pd
         raise ValueError(f"sec_bhavdata file missing columns: {missing}")
     for col in ("SYMBOL", "SERIES"):
         df[col] = df[col].astype(str).str.strip()
-    df = df[(df["SERIES"] == "EQ") & (df["SYMBOL"].isin(universe))].copy()
+    df = df[(df["SERIES"] == "EQ") & (df["SYMBOL"].isin(archive_names(universe)))].copy()
     if df.empty:
         return df
+    df["SYMBOL"] = df["SYMBOL"].map(canonical)
 
     for col in ("TTL_TRD_QNTY", "DELIV_QTY", "DELIV_PER"):
         df[col] = pd.to_numeric(df[col].astype(str).str.strip(), errors="coerce")

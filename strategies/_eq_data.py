@@ -33,6 +33,7 @@ from typing import Iterable, List, Optional
 import pandas as pd
 
 from core.data_cache_io import find_tables, read_table
+from core.universe import archive_names, canonical, retired_names
 
 logger = logging.getLogger(__name__)
 
@@ -53,15 +54,25 @@ def load_universe(path: Path = CACHE_DIR / "nifty200.csv") -> List[str]:
     df = pd.read_csv(path)
     if "symbol" not in df.columns:
         raise ValueError(f"{path} must have a 'symbol' column")
-    return sorted({str(s).strip().upper() for s in df["symbol"] if str(s).strip()})
+    return sorted({canonical(str(s).strip().upper()) for s in df["symbol"] if str(s).strip()})
 
 
 def _load_eq_cache(symbol: str) -> Optional[pd.DataFrame]:
-    """Load a single per-symbol cache table; return None if absent."""
-    try:
-        df = read_table(EQ_CACHE_DIR / f"{symbol}.parquet", parse_dates=["date"])
-    except FileNotFoundError:
+    """Load a symbol's cache table, joined to the tables under its earlier
+    tickers; return None if there is none."""
+    frames = []
+    for name in retired_names(symbol) + [symbol]:
+        try:
+            frames.append(read_table(EQ_CACHE_DIR / f"{name}.parquet", parse_dates=["date"]))
+        except FileNotFoundError:
+            continue
+    if not frames:
         return None
+    df = frames[0]
+    if len(frames) > 1:
+        df = (pd.concat(frames, ignore_index=True)
+                .drop_duplicates(subset=["date"], keep="last")
+                .sort_values("date").reset_index(drop=True))
     df["symbol"] = symbol
     return df[CANONICAL_COLS]
 
@@ -90,7 +101,7 @@ def _load_stf_proxy(
             f"market_data/fetch_bhavcopy_eq.py (EQ) first."
         )
 
-    universe_set = set(universe)
+    universe_set = archive_names(universe)
     rows: List[pd.DataFrame] = []
     for f in files:
         df = read_table(
@@ -116,6 +127,7 @@ def _load_stf_proxy(
         raise RuntimeError(f"No STF rows in {raw_dir} match universe of {len(universe)} names")
 
     long = pd.concat(rows, ignore_index=True)
+    long["TckrSymb"] = long["TckrSymb"].map(canonical)
     long["volume"] = long["TtlTradgVol"].astype(float) * long["NewBrdLotQty"].astype(float)  # share-equivalent
     out = long.rename(columns={
         "TradDt": "date", "TckrSymb": "symbol",
@@ -171,7 +183,7 @@ def load_equity_panel(
     """
     if universe is None:
         universe = load_universe()
-    universe = sorted({s.upper() for s in universe})
+    universe = sorted({canonical(s.upper()) for s in universe})
 
     if source not in {"cache", "stf", "auto"}:
         raise ValueError(f"source must be cache|stf|auto, got {source!r}")

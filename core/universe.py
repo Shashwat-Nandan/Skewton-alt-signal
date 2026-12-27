@@ -25,7 +25,7 @@ than deriving it. Evidence for every entry belongs in the comment next to it.
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 from typing import Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,17 @@ SYMBOL_ALIASES: Dict[str, str] = {
     # 2026-02-26, first LTM row the next session). ISIN INE214T01019 is
     # identical on both sides in the equity archive — same security.
     "LTIM": "LTM",
+    # The rest: every rename in NSE's symbolchange.csv since May 2024 (the start
+    # of our archives) whose new ticker trades F&O. In the equity bhavcopy each
+    # keeps its ISIN, the old ticker is gone the next session, and that session's
+    # previous close is the old ticker's last close. scripts/reconcile_universe.py
+    # reports the next one.
+    "ICICIPRULI": "ICICILIFE",    # 2026-10-23, INE726G01019
+    "AMIORG": "ACUTAAS",          # 2025-06-02, INE00FF01025
+    "ZOMATO": "ETERNAL",          # 2025-04-09, INE758T01015
+    "GMRINFRA": "GMRAIRPORT",     # 2024-12-11, INE776C01039
+    "GET&D": "GVT&D",             # 2024-11-05, INE200A01026
+    "MCDOWELL-N": "UNITDSPR",     # 2024-06-07, INE854D01024
 }
 
 
@@ -69,7 +80,10 @@ HISTORY_START: Dict[str, date] = {
 # every regression that spans it. Each factor is the lot-size ratio of the same
 # contract across the ex-date in NSE's F&O bhavcopy (BPCL, before the current
 # file format: the equity bhavcopy price ratio).
-# An entry may be added ahead of time: it has no effect before its ex-date.
+# An entry may be added ahead of time: it has no effect before its ex-date, and
+# on that morning the pair runner opens nothing on a hedge ratio fitted earlier
+# (splits_after). Added late, re-run core.screen_pairs: ratios already in the
+# candidate lists were fitted across the unadjusted step.
 PRICE_FACTORS: Dict[str, Tuple[Tuple[date, float], ...]] = {
     "BPCL": ((date(2024, 6, 21), 2.0),),
     "RELIANCE": ((date(2024, 10, 28), 2.0),),
@@ -93,6 +107,21 @@ def canonical(symbol: str) -> str:
     return SYMBOL_ALIASES.get(symbol, symbol)
 
 
+def retired_names(symbol: str) -> List[str]:
+    """Earlier tickers of `symbol`, whose cached history belongs to it."""
+    return [old for old, new in SYMBOL_ALIASES.items() if new == canonical(symbol)]
+
+
+def archive_names(symbols: Iterable[str]) -> set:
+    """Every ticker the archives may file `symbols` under, old and new. Filter on
+    these, then map the rows with `canonical`."""
+    out = set()
+    for s in symbols:
+        out.add(canonical(s))
+        out.update(retired_names(s))
+    return out
+
+
 def history_start(symbol: str) -> Optional[date]:
     """Earliest economically comparable date for `symbol`, or None."""
     return HISTORY_START.get(canonical(symbol))
@@ -105,6 +134,17 @@ def price_factors(symbol: str, today: Optional[date] = None
     today = today or date.today()
     return tuple((ex, f) for ex, f in PRICE_FACTORS.get(canonical(symbol), ())
                  if ex <= today)
+
+
+def splits_after(symbols: Iterable[str], since: Optional[date],
+                 today: Optional[date] = None) -> List[Tuple[str, date]]:
+    """(symbol, ex-date) for each split in effect today with an ex-date after
+    `since`: a hedge ratio, lot or entry price from `since` is then in the old
+    unit. `since=None` (date unknown) looks back 7 days, the oldest candidate
+    list the runners accept by default."""
+    since = since or (today or date.today()) - timedelta(days=7)
+    return [(s, ex) for s in symbols for ex, _ in price_factors(s, today)
+            if ex > since]
 
 
 def warn_suspected_splits(panel, context: str,

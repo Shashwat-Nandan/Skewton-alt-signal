@@ -42,6 +42,8 @@ from typing import Dict, List, Optional, Tuple
 import pandas as pd
 import requests
 
+from core.universe import canonical
+
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path("./data_cache") / "board_meetings"
@@ -245,6 +247,7 @@ def load_results_calendar(cache_dir: Optional[Path] = None) -> pd.DataFrame:
     df["announced_at"] = pd.to_datetime(df.bm_timestamp, format="%d-%b-%Y %H:%M:%S",
                                         errors="coerce")
     df = df.dropna(subset=["event_date"]).rename(columns={"bm_symbol": "symbol"})
+    df["symbol"] = df["symbol"].map(canonical)
     df = df.sort_values(["symbol", "event_date", "announced_at"])
 
     # Anti-look-ahead depends entirely on announced_at. If NSE changes the

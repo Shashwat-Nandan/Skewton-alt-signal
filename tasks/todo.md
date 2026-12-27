@@ -18,6 +18,21 @@ agree on every lot. Live stock lots come from the broker master, so they are rig
       ratios across each ex-date.
 - [x] A one-session fall below 0.70x that is not listed logs a WARNING.
 - [x] 5-min Kalman research leaves out a table that starts before a split.
+- [x] Code review of the above (2026-12-27), two regressions fixed:
+      - Ex-date morning: a hedge ratio screened before the split no longer opens
+        a trade (`block_entries_after_split`, until the next screen). A position
+        held through a split is paged CRITICAL and never rewritten; live, the
+        broker reconcile then refuses to start.
+      - Replays restate the lot when the newest bhavcopy predates the split.
+      - Kalman pairs: a flat pair's saved filter from before a split is reseeded.
+- [x] Ticker renames (owner request 2026-12-27): ICICIPRULI -> ICICILIFE and five
+      more in `SYMBOL_ALIASES`, read through by the equity, delivery, futures
+      proxy, OI, ATM-IV and results-calendar loaders and both daily fetchers.
+      `reconcile_universe` now checks NSE's symbolchange.csv weekly.
+- [ ] `equity_ohlcv/` is raw bhavcopy, not split-adjusted, although
+      `_eq_data.py` says it is. Swing, buy-on-gap and delivery read TECHM's bonus
+      as a 49% fall. Not changed here.
+- [ ] Calendar positions held through a split are not detected (pairs only).
 - [ ] Owner: did any pair or calendar hold TECHM over 2026-11-27 -> 11-30? Saved
       legs keep the old lot and entry price, so their P&L would be wrong.
 - [ ] Owner: `NIFTY_50` differs from the index by 7 names each way. Not changed.
