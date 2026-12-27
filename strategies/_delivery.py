@@ -39,7 +39,7 @@ from typing import Iterable, Optional
 import pandas as pd
 
 from core.data_cache_io import read_table
-from core.universe import archive_names, canonical
+from core.universe import adjust_splits, archive_names, canonical
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,8 @@ def load_delivery_panel(
         return pd.DataFrame(columns=PANEL_COLS)
     out = pd.concat(frames, ignore_index=True).drop_duplicates(
         subset=["symbol", "date"], keep="last")
+    # Share counts in the unit of the split-adjusted closes they are multiplied by.
+    out = adjust_splits(out, (), ("traded_qty", "deliv_qty"))
     return out[PANEL_COLS].sort_values(["symbol", "date"]).reset_index(drop=True)
 
 

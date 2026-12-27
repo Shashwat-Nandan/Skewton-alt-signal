@@ -68,6 +68,7 @@ from core.runner_common import (
     install_signal_handlers,
     sleep_until,
 )
+from core.universe import splits_after
 
 
 HERE = Path(__file__).resolve().parent.parent
@@ -172,6 +173,23 @@ def restore_strategy(strategy, prior: Optional[Dict], log: logging.Logger) -> No
             "spreads in the prior state file are now UNMANAGED; review the "
             "state file under data_cache/ manually.", e,
         )
+
+
+def report_calendars_held_through_split(strategy, log: logging.Logger) -> List[str]:
+    """CRITICAL for each open calendar entered before a split of its stock: the
+    saved lots and entry prices are in the old unit while quotes are in the new
+    one, so its P&L, stop and exit lots are wrong. Reported, not rewritten, as
+    for pairs (run_paper_pairs.block_entries_after_split)."""
+    stale = []
+    for sym, trade in strategy.state.open_calendars.items():
+        splits = splits_after([sym], trade.entry_time.date())
+        if splits:
+            stale.append(sym)
+            log.critical(
+                "%s calendar was opened %s, before the split/bonus of %s. Its P&L "
+                "and exit signals are WRONG. Close it by hand.", sym,
+                trade.entry_time.date(), ", ".join(str(ex) for _, ex in splits))
+    return stale
 
 
 def write_state_file(strategy, system: str, log: logging.Logger,
@@ -656,6 +674,7 @@ def main():
     # captures the session baseline internally; call it explicitly too so the
     # fresh-start path (no prior state) also anchors the baseline to now.
     restore_strategy(strategy, load_prior_state(args.system, log), log)
+    report_calendars_held_through_split(strategy, log)
     strategy._capture_session_baseline()
 
     # Live-mode safety: the state file is the runner's view; the broker is the

@@ -29,10 +29,24 @@ agree on every lot. Live stock lots come from the broker master, so they are rig
       more in `SYMBOL_ALIASES`, read through by the equity, delivery, futures
       proxy, OI, ATM-IV and results-calendar loaders and both daily fetchers.
       `reconcile_universe` now checks NSE's symbolchange.csv weekly.
-- [ ] `equity_ohlcv/` is raw bhavcopy, not split-adjusted, although
-      `_eq_data.py` says it is. Swing, buy-on-gap and delivery read TECHM's bonus
-      as a 49% fall. Not changed here.
-- [ ] Calendar positions held through a split are not detected (pairs only).
+- [x] Equity books (owner request 2026-12-27). `equity_ohlcv/` is raw bhavcopy, not
+      split-adjusted as its comments said; swing, buy-on-gap and delivery read
+      TECHM's bonus as a 49% fall. Now restated on read, with volume, delivery
+      quantity and open interest restated the other way.
+      - `PRICE_FACTORS` covers every F&O stock from 2022-01. Over 281 stocks and
+        1,228 sessions, one-day falls below 0.70x go from 76 to 3: PEL and
+        TATAMOTORS demergers, and POLICYBZR, a real crash.
+      - VEDL, ABFRL and SIEMENS demerged: `HISTORY_START`, not a factor. VEDL
+        therefore has too little history for the 200-day average until ~Feb 2027.
+      - A held swing or delivery position is restated in dashboard.db (paper
+        books: quantity up, prices down, rupee risk unchanged), once, and noted
+        in its rationale.
+- [x] Calendars held through a split are reported CRITICAL in the arbitrage log.
+      No Telegram page: that runner has none.
+- [ ] A swing or delivery position held through a DEMERGER is still stopped out
+      at the lower price. There is no factor for one; not handled.
+- [ ] Swing, buy-on-gap and delivery backtests before this date read splits as
+      crashes. Not re-run.
 - [ ] Owner: did any pair or calendar hold TECHM over 2026-11-27 -> 11-30? Saved
       legs keep the old lot and entry price, so their P&L would be wrong.
 - [ ] Owner: `NIFTY_50` differs from the index by 7 names each way. Not changed.

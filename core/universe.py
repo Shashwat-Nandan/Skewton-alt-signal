@@ -70,6 +70,11 @@ HISTORY_START: Dict[str, date] = {
     # screening until it has earned the history. That is the correct answer,
     # not a bug to route around.
     "TMPV": date(2025, 10, 24),
+    # Demergers by ex-date. Lot unchanged in the F&O bhavcopy, so not a split:
+    # the price fell because part of the company left.
+    "VEDL": date(2026, 4, 30),       # four businesses; 0.35x in a day
+    "ABFRL": date(2025, 5, 22),      # Madura Fashion; 0.33x
+    "SIEMENS": date(2025, 4, 7),     # Siemens Energy India; 0.57x
 }
 
 
@@ -77,24 +82,90 @@ HISTORY_START: Dict[str, date] = {
 # The company is unchanged but the price unit is not: from the ex-date NSE
 # divides the futures price by `factor` and multiplies the lot by it. The
 # bhavcopy is not restated, so without this a split reads as a crash inside
-# every regression that spans it. Each factor is the lot-size ratio of the same
-# contract across the ex-date in NSE's F&O bhavcopy (BPCL, before the current
-# file format: the equity bhavcopy price ratio).
+# every regression and indicator that spans it.
+#
+# Every stock on the F&O board since July 2024, from 2022-01 (the start of the
+# equity caches). Each factor is the lot-size ratio of the same contract across
+# the ex-date in NSE's F&O bhavcopy. Where the stock had no futures then: an ISIN
+# change (face-value split), the company's notice, or a one-day fall beyond the
+# 20% price band such stocks have, which only an ex-date can produce.
+# Bonuses smaller than 1:5 are not listed. A crash is not a split: IEX, CYIENT,
+# INDUSINDBK and POLICYBZR fell 23-36% in a day with the lot unchanged.
 # An entry may be added ahead of time: it has no effect before its ex-date, and
 # on that morning the pair runner opens nothing on a hedge ratio fitted earlier
 # (splits_after). Added late, re-run core.screen_pairs: ratios already in the
 # candidate lists were fitted across the unadjusted step.
 PRICE_FACTORS: Dict[str, Tuple[Tuple[date, float], ...]] = {
-    "BPCL": ((date(2024, 6, 21), 2.0),),
-    "RELIANCE": ((date(2024, 10, 28), 2.0),),
-    "DRREDDY": ((date(2024, 10, 28), 5.0),),
-    "WIPRO": ((date(2024, 12, 3), 2.0),),
-    "SHRIRAMFIN": ((date(2025, 1, 10), 5.0),),
+    "360ONE": ((date(2023, 3, 2), 4.0),),
+    "ACUTAAS": ((date(2025, 4, 25), 2.0),),
+    "ADANIPOWER": ((date(2025, 9, 22), 5.0),),
+    "ANANDRATHI": ((date(2025, 3, 5), 2.0), (date(2026, 6, 3), 2.0)),
+    "ANGELONE": ((date(2026, 2, 26), 10.0),),
+    "ASHOKLEY": ((date(2025, 7, 16), 2.0),),
+    "ASTRAL": ((date(2023, 3, 14), 4 / 3),),
+    "AUBANK": ((date(2022, 6, 9), 2.0),),
+    "BAJAJFINSV": ((date(2022, 9, 13), 10.0),),
     "BAJFINANCE": ((date(2025, 6, 16), 10.0),),
-    "NESTLEIND": ((date(2025, 8, 8), 2.0),),
+    "BDL": ((date(2024, 5, 24), 2.0),),
+    "BEL": ((date(2022, 9, 15), 3.0),),
+    "BLUESTARCO": ((date(2023, 6, 20), 2.0),),
+    "BOSCHLTD": ((date(2026, 12, 23), 20.0),),
+    "BPCL": ((date(2024, 6, 21), 2.0),),
+    "BSE": ((date(2022, 3, 21), 3.0), (date(2025, 5, 23), 3.0)),
+    "CAMS": ((date(2025, 12, 5), 5.0),),
+    "CANBK": ((date(2024, 5, 15), 5.0),),
+    "CDSL": ((date(2024, 8, 23), 2.0),),
+    "COCHINSHIP": ((date(2024, 1, 10), 2.0),),
+    "COFORGE": ((date(2025, 6, 4), 5.0),),
+    "CONCOR": ((date(2025, 7, 4), 1.25),),
+    "CUB": ((date(2026, 6, 12), 4 / 3),),
+    "DRREDDY": ((date(2024, 10, 28), 5.0),),
+    "GAIL": ((date(2022, 9, 6), 1.5),),
+    "GODFRYPHLP": ((date(2025, 9, 16), 3.0),),
+    "HAL": ((date(2023, 9, 28), 2.0),),
+    "HDFCAMC": ((date(2025, 11, 26), 2.0),),
     "HDFCBANK": ((date(2025, 8, 26), 2.0),),
+    "HINDPETRO": ((date(2024, 6, 21), 1.5),),
+    "IGL": ((date(2025, 1, 31), 2.0),),
+    "INDIAMART": ((date(2023, 6, 21), 2.0),),
+    "INOXWIND": ((date(2024, 5, 24), 4.0),),
+    "IOC": ((date(2022, 6, 30), 1.5),),
+    "IPCALAB": ((date(2022, 1, 10), 2.0),),
+    "IRB": ((date(2023, 2, 22), 10.0), (date(2026, 3, 30), 2.0)),
+    "JUBLFOOD": ((date(2022, 4, 19), 5.0),),
+    "KARURVYSYA": ((date(2025, 8, 26), 1.2),),
     "KOTAKBANK": ((date(2026, 1, 14), 5.0),),
+    "LALPATHLAB": ((date(2025, 12, 19), 2.0),),
+    "LICI": ((date(2026, 5, 29), 2.0),),
+    "LODHA": ((date(2023, 5, 31), 2.0),),
+    "MAZDOCK": ((date(2024, 12, 27), 2.0),),
+    "MCX": ((date(2026, 1, 2), 5.0),),
+    "METROPOLIS": ((date(2026, 3, 20), 4.0),),
+    "MOTHERSON": ((date(2022, 10, 3), 1.5), (date(2025, 7, 18), 1.5)),
+    "MOTILALOFS": ((date(2024, 6, 10), 4.0),),
+    "NAUKRI": ((date(2025, 5, 7), 5.0),),
+    "NBCC": ((date(2024, 10, 7), 1.5),),
+    "NESTLEIND": ((date(2024, 1, 5), 10.0), (date(2025, 8, 8), 2.0)),
+    "NMDC": ((date(2024, 12, 27), 3.0),),
+    "NUVAMA": ((date(2025, 12, 26), 5.0),),
+    "NYKAA": ((date(2022, 11, 10), 6.0),),
+    "OIL": ((date(2024, 7, 2), 1.5),),
+    "PATANJALI": ((date(2025, 9, 11), 3.0),),
+    "PERSISTENT": ((date(2024, 3, 28), 2.0),),
+    "PFC": ((date(2023, 9, 21), 1.25),),
+    "PGEL": ((date(2024, 7, 10), 10.0),),
+    "PHOENIXLTD": ((date(2024, 9, 20), 2.0),),
+    "PIDILITIND": ((date(2025, 9, 23), 2.0),),
+    "POWERGRID": ((date(2023, 9, 12), 4 / 3),),
+    "RECLTD": ((date(2022, 8, 17), 4 / 3),),
+    "RELIANCE": ((date(2024, 10, 28), 2.0),),
+    "SHRIRAMFIN": ((date(2025, 1, 10), 5.0),),
+    "TATASTEEL": ((date(2022, 7, 28), 10.0),),
     "TECHM": ((date(2026, 11, 30), 2.0),),
+    "TORNTPHARM": ((date(2022, 7, 8), 2.0),),
+    "TRENT": ((date(2026, 6, 4), 1.5),),
+    "VBL": ((date(2022, 6, 6), 1.5), (date(2023, 6, 15), 2.0), (date(2024, 9, 12), 2.5)),
+    "WIPRO": ((date(2024, 12, 3), 2.0),),
 }
 
 # One-session close ratio taken as an unlisted split. Genuine one-day falls in
@@ -147,6 +218,33 @@ def splits_after(symbols: Iterable[str], since: Optional[date],
             if ex > since]
 
 
+def restate_position_row(row: Dict) -> Optional[Dict]:
+    """A held cash-equity position restated for the splits since its entry, or
+    None if there are none. A holder really does receive the extra shares, so
+    cost and risk in rupees are unchanged; without this its stop sits above the
+    new price and it books a loss that never happened.
+
+    `rationale` records each restatement, which is also what stops the next run
+    from applying it again."""
+    out, note = dict(row), row.get("rationale") or ""
+    entry = date.fromisoformat(str(row["entry_dt"])[:10])
+    marked = str(row.get("last_mtm_dt") or "")[:10]
+    for ex, factor in price_factors(row["symbol"]):
+        tag = f"[restated x{factor:g} for the split of {ex}]"
+        if ex <= entry or tag in note:
+            continue
+        for col in ("entry_px", "initial_sl", "current_sl", "target", "atr_at_entry",
+                    "high_watermark"):
+            if out.get(col) is not None:
+                out[col] = float(out[col]) / factor
+        if out.get("last_mtm_px") is not None and marked < ex.isoformat():
+            out["last_mtm_px"] = float(out["last_mtm_px"]) / factor
+        out["qty"] = int(round(int(out["qty"]) * factor, 6))
+        note = f"{note} {tag}".strip()
+        out["rationale"] = note
+    return out if note != (row.get("rationale") or "") else None
+
+
 def warn_suspected_splits(panel, context: str,
                           log: Optional[logging.Logger] = None) -> List[str]:
     """Log a WARNING for one-session falls that look like a split missing from
@@ -179,8 +277,13 @@ def apply_long(df, symbol_col: str = "symbol", date_col: str = "date"):
         return df
     out = df.copy()
     out[symbol_col] = out[symbol_col].map(lambda s: SYMBOL_ALIASES.get(s, s))
-    out = _adjust_long(out, symbol_col, date_col)
-    if not HISTORY_START:
+    out = adjust_splits(out, ("close", "spot"), ("lot_size",), symbol_col, date_col)
+    return cut_history(out, symbol_col, date_col)
+
+
+def cut_history(out, symbol_col: str = "symbol", date_col: str = "date"):
+    """Drop a long frame's rows from before their HISTORY_START."""
+    if not HISTORY_START or out.empty:
         return out
     # Vectorised, not apply(axis=1): this runs on the live seeding path
     # (calendar_meanreversion → load_stf_panel) over the whole archive —
@@ -196,22 +299,29 @@ def apply_long(df, symbol_col: str = "symbol", date_col: str = "date"):
     return out[~mask]
 
 
-def _adjust_long(out, symbol_col: str, date_col: str):
+def adjust_splits(out, price_cols: Iterable[str], qty_cols: Iterable[str] = (),
+                  symbol_col: str = "symbol", date_col: str = "date"):
+    """Restate a long frame's rows from before each split in today's unit: price
+    columns divided by the factor, share counts multiplied by it. Columns that
+    are absent are skipped. Returns a new frame when anything changes."""
     present = set(out[symbol_col].unique())
-    symbols = [s for s in PRICE_FACTORS if s in present]
+    symbols = [s for s in PRICE_FACTORS if s in present and price_factors(s)]
     if not symbols:
         return out
+    out = out.copy()
+    prices = [c for c in price_cols if c in out.columns]
+    qtys = [c for c in qty_cols if c in out.columns]
+    out[prices] = out[prices].astype(float)
     dates = out[date_col].map(lambda d: d.date() if hasattr(d, "date") else d)
     for sym in symbols:
+        rows = out[symbol_col] == sym
         for ex, factor in price_factors(sym):
-            before = (out[symbol_col] == sym) & (dates < ex)
-            for col in ("close", "spot"):
-                if col in out.columns:
-                    out.loc[before, col] = out.loc[before, col] / factor
-            if "lot_size" in out.columns:
-                out.loc[before, "lot_size"] = (
-                    (out.loc[before, "lot_size"] * factor).round()
-                    .astype(out["lot_size"].dtype))
+            before = rows & (dates < ex)
+            for col in prices:
+                out.loc[before, col] = out.loc[before, col] / factor
+            for col in qtys:
+                out.loc[before, col] = (
+                    (out.loc[before, col] * factor).round().astype(out[col].dtype))
     return out
 
 

@@ -53,6 +53,7 @@ from core.runner_common import (  # noqa: E402
     assert_disk_space_ok,
     assert_timezone_ist,
 )
+from core.universe import canonical, restate_position_row  # noqa: E402
 
 # EQ-FU-2: shared fill-filter constants (re-exported by the strategy module
 # so runner and backtester consume one truth).
@@ -129,8 +130,16 @@ def _load_open_positions_into_strategy(strategy, log: logging.Logger) -> tuple[i
     n = n_bad = 0
     for r in rows:
         try:
+            restated = restate_position_row(r)
+            if restated is not None:
+                db.restate_position("delivery_positions", restated)
+                log.warning("[%s] position restated for a split: qty %s -> %s, entry "
+                            "₹%.2f -> ₹%.2f, stop ₹%.2f -> ₹%.2f", r["symbol"], r["qty"],
+                            restated["qty"], r["entry_px"], restated["entry_px"],
+                            r["current_sl"], restated["current_sl"])
+                r = restated
             pos = EquityPosition(
-                symbol=r["symbol"], side=r["side"],
+                symbol=canonical(r["symbol"]), side=r["side"],
                 entry_dt=pd.Timestamp(r["entry_dt"]),
                 entry_px=float(r["entry_px"]),
                 qty=int(r["qty"]),
