@@ -508,6 +508,8 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --forc
 
 **Minimum reward/risk:** a stock is not entered below 1R, measured from the price it would fill at (`MIN_ENTRY_R_STOCKS`, owner 2026-12-28), nor when that price is already past the stop; also recorded as SKIPPED. NIFTY and BANKNIFTY have no minimum.
 
+**MA trend label:** after the day is settled and saved, the runner records whether MA momentum (`strategies/ma_momentum.py`, NIFTY windows, buffer as a share of price) agreed with each signal, in `data_cache/camarilla_paper_ma_labels.json` (owner 2026-12-28, for the review only: no trade depends on it, and a failure leaves the run's result unchanged). A signal with incomplete history is retried at the end of the next session, or by hand after the close: `TZ=Asia/Kolkata .venv/bin/python -m runners.label_camarilla_ma`.
+
 ```bash
 journalctl -u camarilla-paper.service -f
 tail -f logs/paper-camarilla-$(date +%F).log

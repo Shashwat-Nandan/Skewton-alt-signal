@@ -527,7 +527,9 @@ def main(argv=None) -> int:
                              BrokerRateLimiter(rate_per_sec=1.0, burst=2))
     contracts, problems = resolve_contracts(client.instruments("NSE"),
                                             client.instruments("NFO"), underlyings, today)
-    prev = previous_session(today, load_holidays(HOLIDAYS_PATH))
+    holidays = load_holidays(HOLIDAYS_PATH)
+    prev = previous_session(today, holidays)
+    spot_tokens = {u: c["spot_token"] for u, c in contracts.items()}
     restored, seen = load_today_state(today, log)
     books: Dict[str, BreakoutBook] = {}
 
@@ -622,7 +624,18 @@ def main(argv=None) -> int:
             status = "error"
         write_state(today, books, contracts, problems, seen, status, args.poll_seconds,
                     halt_flags())
+        if status == "done":
+            label_signals()
         return 0 if status in ("done", "stopped") else 1
+
+    def label_signals() -> None:
+        """For the review only, and only once everything above is on disk: a
+        failure here must not change the day's record or the exit code."""
+        try:
+            from runners.label_camarilla_ma import label_ledger
+            label_ledger(client, spot_tokens, holidays, log, LEDGER_PATH, time.sleep)
+        except (Exception, KeyboardInterrupt) as e:
+            log.error("MA labels not written: %s: %s", type(e).__name__, e)
 
     if args.dry_run:
         write_state(today, books, contracts, problems, seen, "dry-run", args.poll_seconds,

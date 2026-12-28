@@ -28,6 +28,7 @@ router = APIRouter(prefix="/camarilla-paper", tags=["camarilla-paper"])
 DATA_CACHE = REPO_ROOT / "data_cache"
 STATE_NAME = "camarilla_paper_state.json"
 LEDGER_NAME = "camarilla_paper_ledger.jsonl"
+MA_LABELS_NAME = "camarilla_paper_ma_labels.json"
 SILENT_FAIL_NAME = "camarilla_paper_silent_fail.flag"
 GATE_MIN_TRADES = 40
 GATE_COST_STRESS = 1.5
@@ -67,6 +68,7 @@ class Book(BaseModel):
     last_fut: Optional[float] = None
     last_hhmm: Optional[int] = None
     note: str = ""
+    ma: Optional[str] = None    # agrees / neutral / against; None: not labelled (yet)
 
 
 class Gate(BaseModel):
@@ -153,6 +155,19 @@ def _read_ledger():
     return sorted(rows.values(), key=lambda b: (b.day, b.underlying), reverse=True), skipped
 
 
+def _read_ma_labels() -> Dict[str, str]:
+    """{book id: did MA momentum agree}, written after the close by
+    runners/label_camarilla_ma.py. Extra information: unreadable is no label."""
+    try:
+        return {k: str(v["ma"]) for k, v in
+                json.loads((DATA_CACHE / MA_LABELS_NAME).read_text()).items()}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logger.warning("camarilla MA labels unreadable: %s", e)
+        return {}
+
+
 def gate(underlying: str, books: List[Book]) -> Gate:
     traded = [b for b in books if b.entry_fut is not None and b.net_inr is not None]
     net = sum(b.net_inr for b in traded)
@@ -172,6 +187,9 @@ def gate(underlying: str, books: List[Book]) -> Gate:
 def camarilla_paper() -> CamarillaResponse:
     today, err = _read_today(datetime.now())
     history, skipped = _read_ledger()
+    ma = _read_ma_labels()
+    for b in history:
+        b.ma = ma.get(b.id)
     closed = [b for b in history if b.state == "CLOSED"]
     by_name: Dict[str, List[Book]] = {}
     for b in history:

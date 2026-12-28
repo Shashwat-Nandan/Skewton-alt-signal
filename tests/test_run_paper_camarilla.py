@@ -659,3 +659,40 @@ def test_an_answer_without_the_previous_session_is_asked_again(monkeypatch, tmp_
     rc, books, _ = _play(monkeypatch, tmp_path, s)
     assert rc == 0 and books["NIFTY"]["state"] == state
     assert books["TCS"]["state"] == "NO_SIGNAL" and len(asked) <= 4
+
+
+# --- MA-momentum label (owner, 2026-12-28: recorded for the review, never a rule) ----
+
+def _breakout(u, hhmm):
+    return LV.c if u != "NIFTY" or hhmm < 1000 else 24215.0
+
+
+def test_the_label_is_written_after_the_days_record(monkeypatch, tmp_path):
+    from runners import label_camarilla_ma as lm
+    seen = []
+    real = lm.label_ledger
+
+    def spy(client, tokens, holidays, log, ledger, sleep):
+        seen.append((json.loads(rp.STATE_PATH.read_text())["status"], len(rp.ledger_ids())))
+        return real(client, tokens, holidays, log, ledger, sleep)
+
+    monkeypatch.setattr(lm, "label_ledger", spy)
+    s = _Session(_breakout)
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and seen == [("done", 3)] and n == 3
+    # One bar beyond H4 after a flat day: no trend yet, by the strategy's buffer.
+    labels = json.loads((tmp_path / lm.LABELS_NAME).read_text())
+    assert {k: v["ma"] for k, v in labels.items()} == {f"{TODAY}:NIFTY": lm.NEUTRAL}
+
+
+@pytest.mark.parametrize("error", [RuntimeError("bad labels file"), KeyboardInterrupt()])
+def test_a_label_failure_changes_nothing_about_the_day(monkeypatch, tmp_path, error):
+    from runners import label_camarilla_ma as lm
+
+    def boom(*a):
+        raise error
+
+    monkeypatch.setattr(lm, "label_ledger", boom)
+    rc, books, n = _play(monkeypatch, tmp_path, _Session(_breakout))
+    assert rc == 0 and n == 3 and books["NIFTY"]["state"] == "CLOSED"
+    assert json.loads(rp.STATE_PATH.read_text())["status"] == "done"
