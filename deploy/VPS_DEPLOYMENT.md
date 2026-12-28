@@ -506,7 +506,7 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --forc
 
 **Entry limit:** BANKNIFTY is not entered more than 0.2% beyond H4/L4 (`MAX_ENTRY_SLIP`, owner 2026-12-24); the signal is recorded as SKIPPED. No other name has that limit.
 
-**Minimum reward/risk:** a stock is not entered below 1R, measured from the price it would fill at (`MIN_ENTRY_R_STOCKS`, owner 2026-12-28); also recorded as SKIPPED. NIFTY and BANKNIFTY have no minimum.
+**Minimum reward/risk:** a stock is not entered below 1R, measured from the price it would fill at (`MIN_ENTRY_R_STOCKS`, owner 2026-12-28), nor when that price is already past the stop; also recorded as SKIPPED. NIFTY and BANKNIFTY have no minimum.
 
 ```bash
 journalctl -u camarilla-paper.service -f

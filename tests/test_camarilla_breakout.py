@@ -257,6 +257,28 @@ def test_an_entry_below_the_minimum_r_is_skipped(side):
     assert "minimum 1R" in b.note
 
 
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_an_entry_already_past_its_stop_is_skipped(side):
+    """A signal can wait for its first price while the spot falls back through the
+    stop. With no risk left R is undefined, not unlimited: entering would only pay
+    the costs of an instant stop-out and count it towards the paper gate."""
+    close, stop, step = ((LV.h4 + 5, LV.h3, 1) if side == "LONG" else (LV.l4 - 5, LV.l3, -1))
+    for px in (stop, stop - step):
+        b = _book(min_entry_r=1.0)
+        b.on_bar_close(1100, close)
+        b.on_price(1101, px, px + 100)
+        assert (b.side, b.state) == (side, cb.SKIPPED), px
+        assert b.entry_fut is None and "past the stop" in b.note
+    just_inside = _book(min_entry_r=1.0)
+    just_inside.on_bar_close(1100, close)
+    just_inside.on_price(1101, stop + step, stop + 100)
+    assert just_inside.state == cb.OPEN
+    no_minimum = _book()                            # the indexes: as backtested
+    no_minimum.on_bar_close(1100, close)
+    no_minimum.on_price(1101, stop - step, stop + 100)
+    assert no_minimum.exit_reason == "STOP"
+
+
 def test_measured_at_the_levels_the_rule_would_never_skip():
     """Why the entry price is used: at H4/L4 every session offers over 1.6R."""
     for h, l, c in ((101, 100, 100), (101, 100, 101), (150, 100, 120), (24200, 24000, 24100)):

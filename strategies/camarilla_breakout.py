@@ -145,11 +145,12 @@ class BreakoutBook:
         """How far ``index_px`` is beyond the trigger, as a fraction of it."""
         return self.sign * (index_px - self.trigger) / self.trigger
 
-    def entry_r(self, index_px: float) -> float:
-        """Reward/risk of an entry at ``index_px``. Zero or less: at or past the target."""
+    def entry_r(self, index_px: float) -> Optional[float]:
+        """Reward/risk of an entry at ``index_px``. Zero or less: at or past the
+        target. None: at or past the stop, where there is no risk to measure."""
         risk = self.sign * (index_px - self.stop)
         reward = self.sign * (self.target - index_px)
-        return reward / risk if risk > 0 else float("inf")
+        return reward / risk if risk > 0 else None
 
     # -- events ------------------------------------------------------------------
     def on_bar_close(self, hhmm: int, index_close: float, *, can_enter: bool = True) -> None:
@@ -195,6 +196,11 @@ class BreakoutBook:
                 return
         if self.state == PENDING and self.min_entry_r is not None:
             r = self.entry_r(index_px)
+            if r is None:
+                self.state = SKIPPED
+                self.note = (f"not entered: {index_px:.1f} is already past the stop "
+                             f"{self.stop:.1f}")
+                return
             if r < self.min_entry_r:
                 self.state = SKIPPED
                 self.note = (f"not entered: {r:.2f}R from {index_px:.1f} (stop {self.stop:.1f}, "

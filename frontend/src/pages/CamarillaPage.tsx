@@ -124,6 +124,12 @@ function formatSigned(v: number | null): string {
   return v == null ? "—" : `${v > 0 ? "+" : ""}${formatNum(v, 1)}`;
 }
 
+/** Filled at or beyond its own stop. ``risk_points`` is a distance, so it can't tell. */
+function enteredPastStop(b: CamarillaBook): boolean {
+  if (b.entry_index == null || b.stop == null) return false;
+  return b.side === "SHORT" ? b.entry_index >= b.stop : b.entry_index <= b.stop;
+}
+
 /** Reward over risk from the price the entry actually got. */
 function entryR(b: CamarillaBook): number | null {
   return b.risk_points && b.reward_points != null ? b.reward_points / b.risk_points : null;
@@ -233,11 +239,15 @@ function SignalTicket({ book }: { book: CamarillaBook }) {
             </div>
           </Field>
           <Field label="Risk / reward from entry">
-            {formatNum(book.risk_points, 1)} / {formatNum(book.reward_points, 1)} pts
-            <div className="text-xs text-muted-foreground">
-              {formatNum(entryR(book), 2)}R · {formatINR((book.risk_points ?? 0) * book.lot)} /{" "}
-              {formatINR((book.reward_points ?? 0) * book.lot)}
-            </div>
+            {enteredPastStop(book) ? "past stop" : (
+              <>
+                {formatNum(book.risk_points, 1)} / {formatNum(book.reward_points, 1)} pts
+                <div className="text-xs text-muted-foreground">
+                  {formatNum(entryR(book), 2)}R · {formatINR((book.risk_points ?? 0) * book.lot)} /{" "}
+                  {formatINR((book.reward_points ?? 0) * book.lot)}
+                </div>
+              </>
+            )}
           </Field>
           <Field label={open ? `Open P&L (${hhmm(book.last_hhmm)})` : `Exit ${hhmm(book.exit_hhmm)}`}>
             {!open && (
@@ -595,7 +605,9 @@ export function CamarillaPage() {
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{formatNum(b.stop, 1)}</TableCell>
                   <TableCell className="text-right tabular-nums">{formatNum(b.target, 1)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{formatNum(entryR(b), 2)}</TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {enteredPastStop(b) ? "past stop" : formatNum(entryR(b), 2)}
+                  </TableCell>
                   <TableCell>{b.entry_fut != null ? hhmm(b.flat_at) : "—"}</TableCell>
                   <TableCell className="text-right tabular-nums">
                     {b.exit_fut != null ? `${formatNum(b.exit_fut, 1)} (${hhmm(b.exit_hhmm)})` : "—"}

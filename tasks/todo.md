@@ -10,6 +10,8 @@ no stock entry below 1R.
 - It is not a fix for the strategy: on the 11,493 train trades, those under 1R
   made +1.45 bp before costs and those at 1R or more +1.41 bp; both lose about 9 bp
   after today's costs. It cuts 38% of the trades, and so of the paper loss.
+- Review: an entry already past its stop read as unlimited R and was taken. Now
+  skipped (stocks); the page says "past stop" there instead of a large R.
 - The record changes meaning on the day this deploys: compare before and after
   separately when reviewing the stocks.
 
