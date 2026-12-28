@@ -668,18 +668,20 @@ def _breakout(u, hhmm):
 
 
 def test_the_label_is_written_after_the_days_record(monkeypatch, tmp_path):
+    """And only from 15:45: the live pair runner shares the Kotak quota."""
     from runners import label_camarilla_ma as lm
     seen = []
     real = lm.label_ledger
 
     def spy(client, tokens, holidays, log, ledger, sleep):
-        seen.append((json.loads(rp.STATE_PATH.read_text())["status"], len(rp.ledger_ids())))
+        seen.append((json.loads(rp.STATE_PATH.read_text())["status"], len(rp.ledger_ids()),
+                     rp.hhmm_of(s.t)))
         return real(client, tokens, holidays, log, ledger, sleep)
 
     monkeypatch.setattr(lm, "label_ledger", spy)
     s = _Session(_breakout)
     rc, books, n = _play(monkeypatch, tmp_path, s)
-    assert rc == 0 and seen == [("done", 3)] and n == 3
+    assert rc == 0 and seen == [("done", 3, 1545)] and n == 3
     # One bar beyond H4 after a flat day: no trend yet, by the strategy's buffer.
     labels = json.loads((tmp_path / lm.LABELS_NAME).read_text())
     assert {k: v["ma"] for k, v in labels.items()} == {f"{TODAY}:NIFTY": lm.NEUTRAL}

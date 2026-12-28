@@ -630,9 +630,14 @@ def main(argv=None) -> int:
 
     def label_signals() -> None:
         """For the review only, and only once everything above is on disk: a
-        failure here must not change the day's record or the exit code."""
+        failure here must not change the day's record or the exit code. The books
+        are usually done by 15:20, while the live runners still need the quota."""
         try:
-            from runners.label_camarilla_ma import label_ledger
+            from runners.label_camarilla_ma import FREE_FROM, label_ledger
+            free = datetime.now().replace(hour=FREE_FROM[0], minute=FREE_FROM[1], second=0,
+                                          microsecond=0)
+            if datetime.now() < free:
+                sleep_until(free, log)
             label_ledger(client, spot_tokens, holidays, log, LEDGER_PATH, time.sleep)
         except (Exception, KeyboardInterrupt) as e:
             log.error("MA labels not written: %s: %s", type(e).__name__, e)

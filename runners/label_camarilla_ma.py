@@ -2,8 +2,8 @@
 
 Owner, 2026-12-28: record it next to the paper trades for the review. On the
 train backtest it was the best filter tried and still lost after costs, so
-nothing here may decide a trade: it runs after the day's books are saved and
-writes only its own file, ``camarilla_paper_ma_labels.json``.
+nothing here may decide a trade: it runs from 15:45, after the day's books are
+saved, and writes only its own file, ``camarilla_paper_ma_labels.json``.
 
 The rule is NIFTY's frozen ``strategies.ma_momentum`` one: SMA(34) against
 SMA(53) of 5-minute spot closes up to the signal bar, with its buffer as a share
@@ -20,7 +20,7 @@ import json
 import logging
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -46,6 +46,9 @@ SHORT, LONG = FROZEN_PARAMS["NIFTY"]["short"], FROZEN_PARAMS["NIFTY"]["long"]
 BUFFER = FROZEN_PARAMS["NIFTY"]["offset"] / 24078.5
 AGREES, NEUTRAL, AGAINST = "agrees", "neutral", "against"
 PASSES, PASS_WAIT_S = 2, 10
+# The live runners share this Kotak quota: no labelling in their hours (the same
+# window as market_data.fetch_index_5min).
+BUSY_FROM, FREE_FROM = (9, 0), (15, 45)
 
 
 def closes_to_signal(bars: pd.DataFrame, day: date, prev: date,
@@ -89,45 +92,35 @@ def label_ledger(client, spot_tokens: Dict[str, int], holidays, log: logging.Log
     out = ledger.with_name(LABELS_NAME)
     # Unreadable labels raise: starting over would silently drop them.
     labels = json.loads(out.read_text()) if out.exists() else {}
-    todo: Dict[str, List[dict]] = {}
-    for r in read_signals(ledger):
-        if r["id"] not in labels:
-            todo.setdefault(r["underlying"], []).append(r)
-    done = 0
+    todo = [r for r in read_signals(ledger) if r["id"] not in labels]
+    total = len(todo)
     for attempt in range(PASSES):
         if attempt and todo:
             sleep(PASS_WAIT_S)
-        for u in list(todo):
-            if u not in spot_tokens:
-                continue
-            days = {r["id"]: date.fromisoformat(r["day"]) for r in todo[u]}
-            prevs = {i: previous_session(d, holidays) for i, d in days.items()}
+        left = []
+        for r in todo:
+            # One request per signal, for its own two sessions: a signal that can
+            # never be labelled must not stretch later requests past Kotak's
+            # 30-day limit. One bad row or failed call is that signal's alone.
+            closes = None
             try:
+                day = date.fromisoformat(r["day"])
+                prev = previous_session(day, holidays)
                 bars = regular_bars(candles_to_frame(client.historical_data(
-                    spot_tokens[u], min(prevs.values()) - timedelta(days=1),
-                    max(days.values()), "5minute") or []))
+                    spot_tokens[r["underlying"]], prev, day, "5minute") or []))
+                closes = closes_to_signal(bars, day, prev, int(r["signal_hhmm"]))
             except Exception as e:
-                log.warning("MA label: %s history failed: %s: %s", u, type(e).__name__, e)
+                log.warning("MA label: %s: %s: %s", r["id"], type(e).__name__, e)
+            if closes is None:
+                left.append(r)
                 continue
-            left = []
-            for r in todo[u]:
-                c = closes_to_signal(bars, days[r["id"]], prevs[r["id"]], int(r["signal_hhmm"]))
-                if c is None:
-                    left.append(r)
-                else:
-                    labels[r["id"]] = label(c, r["side"])
-                    done += 1
-            if left:
-                todo[u] = left
-            else:
-                del todo[u]
-    if done:
-        durable_write_text(out, json.dumps(labels, indent=1, sort_keys=True))
-    missing = sorted(r["id"] for rows in todo.values() for r in rows)
-    log.info("MA label: %d signal(s) labelled, %d without", done, len(missing))
-    if missing:
-        log.warning("MA label: no complete history for %s; retried at the next run", missing)
-    return len(missing)
+            labels[r["id"]] = label(closes, r["side"])
+            durable_write_text(out, json.dumps(labels, indent=1, sort_keys=True))
+        todo = left
+    log.info("MA label: %d signal(s) labelled, %d without", total - len(todo), len(todo))
+    if todo:
+        log.warning("MA label: none for %s; retried at the next run", sorted(r["id"] for r in todo))
+    return len(todo)
 
 
 def main() -> int:
@@ -138,6 +131,11 @@ def main() -> int:
     from runners.run_paper_camarilla import HERE, resolve_contracts
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-8s %(message)s")
     log = logging.getLogger("label_camarilla_ma")
+    now = datetime.now()
+    if now.weekday() < 5 and BUSY_FROM <= (now.hour, now.minute) < FREE_FROM:
+        log.error("refusing: %s is inside 09:00-15:45 IST, when the live runners need this "
+                  "Kotak quota. Re-run after 15:45.", now.strftime("%H:%M"))
+        return 2
     load_dotenv(HERE / ".env")
     names = sorted({r["underlying"] for r in read_signals(LEDGER_PATH)},
                    key=lambda u: (u not in INDEX_SPOT, u))

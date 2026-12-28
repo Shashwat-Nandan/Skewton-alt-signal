@@ -128,6 +128,61 @@ def test_a_failed_call_is_retried_and_a_label_is_never_redone(tmp_path):
     assert led.read_text() == before
 
 
+def test_every_request_is_short_however_old_the_unlabelled_signal(tmp_path):
+    """Kotak refuses 5-minute windows over 30 days. A signal that can never be
+    labelled must not make the name's later signals fail with it."""
+    late, late_prev = date(2027, 2, 15), date(2027, 2, 12)
+    c = Client(_candles([PREV, DAY], rising, drop={(DAY, 1000)}) + _candles([late_prev, late], rising))
+    led = _ledger(tmp_path, _sig(), _sig(day=late))
+    assert _run(c, led) == 1 and set(_labels(tmp_path)) == {f"{late}:TCS"}
+    assert max((to - frm).days for _, frm, to, _ in c.calls) <= 5
+
+
+def test_an_interrupt_keeps_the_labels_already_made(tmp_path):
+    class Stopped(Client):
+        def historical_data(self, token, *a):
+            if token == 8:
+                raise KeyboardInterrupt
+            return super().historical_data(token, *a)
+
+    led = _ledger(tmp_path, _sig(), _sig(u="SBIN"))
+    with pytest.raises(KeyboardInterrupt):
+        _run(Stopped(_candles([PREV, DAY], rising)), led, {"TCS": 7, "SBIN": 8})
+    assert set(_labels(tmp_path)) == {f"{DAY}:TCS"}
+
+
+def test_a_damaged_row_or_unknown_name_stops_only_itself(tmp_path):
+    bad = {"underlying": "TCS", "day": "2026-12-", "side": "LONG", "signal_hhmm": 1000}
+    led = _ledger(tmp_path, bad, _sig(u="GONE"), _sig())
+    assert _run(Client(_candles([PREV, DAY], rising)), led) == 2
+    assert set(_labels(tmp_path)) == {f"{DAY}:TCS"}
+
+
+@pytest.mark.parametrize("hhmm,refused", [((8, 59), False), ((9, 0), True), ((15, 44), True),
+                                          ((15, 45), False)])
+def test_by_hand_it_refuses_the_live_runners_hours(monkeypatch, hhmm, refused):
+    class Clock(lm.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 7, *hhmm)
+
+    class Reached(Exception):
+        pass
+
+    def client(*a, **k):
+        raise Reached
+
+    import core.broker as broker
+    monkeypatch.setattr(lm, "datetime", Clock)
+    monkeypatch.setattr(lm, "read_signals", lambda p: [])
+    monkeypatch.setattr(broker, "get_market_client", client)
+    if refused:
+        assert lm.main() == 2
+    else:
+        with pytest.raises(Reached):
+            lm.main()
+
+
 def test_quiet_days_and_sit_outs_are_not_asked_for(tmp_path):
     quiet = {"underlying": "TCS", "day": DAY.isoformat(), "side": None, "signal_hhmm": None}
     c = Client([])

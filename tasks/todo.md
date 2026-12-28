@@ -6,6 +6,8 @@ Owner approved: record, never act on, whether MA momentum agreed with each signa
       its own file; past signals are backfilled by the same code.
 - [x] Runner calls it last, after the books and state are saved; failure is logged only.
 - [x] Page: "MA trend" column in the signal list.
+- [x] Review fixes: wait for 15:45 (shared Kotak quota), one short request per signal
+      (30-day limit), save after each label, a damaged row stops only itself.
 - Why only a label: on train (stocks, 1R or more) agreeing trades made -5.2 bp after
   costs (921 trades, se 3.8) against -9.1 bp for all, still a loss, and the best of
   several versions tried. With BANKNIFTY's windows -8.2 bp.
