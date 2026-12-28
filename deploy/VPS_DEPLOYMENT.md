@@ -504,7 +504,9 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --forc
 
 **Slow or missing data:** failed or incomplete history calls are retried until 09:14, then loading stops and the names not loaded sit out. A name the broker returns no price for is flagged on the page after 2 minutes, with a Telegram page if it is an open trade or an index; an open trade is then judged on 5-minute history, one bar late.
 
-**Entry limit:** BANKNIFTY is not entered more than 0.2% beyond H4/L4 (`MAX_ENTRY_SLIP`, owner 2026-12-24); the signal is recorded as SKIPPED. No other name has a limit.
+**Entry limit:** BANKNIFTY is not entered more than 0.2% beyond H4/L4 (`MAX_ENTRY_SLIP`, owner 2026-12-24); the signal is recorded as SKIPPED. No other name has that limit.
+
+**Minimum reward/risk:** a stock is not entered below 1R, measured from the price it would fill at (`MIN_ENTRY_R_STOCKS`, owner 2026-12-28), nor when that price is already past the stop; also recorded as SKIPPED. NIFTY and BANKNIFTY have no minimum.
 
 ```bash
 journalctl -u camarilla-paper.service -f

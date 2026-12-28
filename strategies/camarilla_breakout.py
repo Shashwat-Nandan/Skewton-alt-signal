@@ -103,6 +103,10 @@ class BreakoutBook:
     # Furthest an entry may be beyond H4/L4, as a fraction of the level. None = no
     # limit, as backtested.
     max_entry_slip: Optional[float] = None
+    # Least reward/risk an entry may have, measured from the price it would fill
+    # at. None = no minimum, as backtested. Measured at the levels it would be
+    # no rule at all: (H5-H4)/(H4-H3) is at least 1.63 for every session.
+    min_entry_r: Optional[float] = None
     last_index: Optional[float] = None
     last_fut: Optional[float] = None
     last_hhmm: Optional[int] = None
@@ -140,6 +144,13 @@ class BreakoutBook:
     def entry_slip(self, index_px: float) -> float:
         """How far ``index_px`` is beyond the trigger, as a fraction of it."""
         return self.sign * (index_px - self.trigger) / self.trigger
+
+    def entry_r(self, index_px: float) -> Optional[float]:
+        """Reward/risk of an entry at ``index_px``. Zero or less: at or past the
+        target. None: at or past the stop, where there is no risk to measure."""
+        risk = self.sign * (index_px - self.stop)
+        reward = self.sign * (self.target - index_px)
+        return reward / risk if risk > 0 else None
 
     # -- events ------------------------------------------------------------------
     def on_bar_close(self, hhmm: int, index_close: float, *, can_enter: bool = True) -> None:
@@ -182,6 +193,18 @@ class BreakoutBook:
                 self.state = SKIPPED
                 self.note = (f"not entered: {slip:.2%} beyond the trigger, limit "
                              f"{self.max_entry_slip:.2%}")
+                return
+        if self.state == PENDING and self.min_entry_r is not None:
+            r = self.entry_r(index_px)
+            if r is None:
+                self.state = SKIPPED
+                self.note = (f"not entered: {index_px:.1f} is already past the stop "
+                             f"{self.stop:.1f}")
+                return
+            if r < self.min_entry_r:
+                self.state = SKIPPED
+                self.note = (f"not entered: {r:.2f}R from {index_px:.1f} (stop {self.stop:.1f}, "
+                             f"target {self.target:.1f}), minimum {self.min_entry_r:g}R")
                 return
         if self.state == PENDING:
             self.state = OPEN

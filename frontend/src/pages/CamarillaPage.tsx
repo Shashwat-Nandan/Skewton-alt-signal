@@ -124,6 +124,17 @@ function formatSigned(v: number | null): string {
   return v == null ? "—" : `${v > 0 ? "+" : ""}${formatNum(v, 1)}`;
 }
 
+/** Filled at or beyond its own stop. ``risk_points`` is a distance, so it can't tell. */
+function enteredPastStop(b: CamarillaBook): boolean {
+  if (b.entry_index == null || b.stop == null) return false;
+  return b.side === "SHORT" ? b.entry_index >= b.stop : b.entry_index <= b.stop;
+}
+
+/** Reward over risk from the price the entry actually got. */
+function entryR(b: CamarillaBook): number | null {
+  return b.risk_points && b.reward_points != null ? b.reward_points / b.risk_points : null;
+}
+
 /** The trade ticket: what to enter, where it stops, where it takes profit. */
 function SignalTicket({ book }: { book: CamarillaBook }) {
   const lv = book.levels;
@@ -180,11 +191,11 @@ function SignalTicket({ book }: { book: CamarillaBook }) {
   if (book.state === "NO_SIGNAL") {
     return <p className="text-sm text-muted-foreground">No close beyond H4/L4 by 14:30.</p>;
   }
-  const lot = book.lot;
-  const riskInr = book.risk_points != null ? book.risk_points * lot : null;
-  const rewardInr = book.reward_points != null ? book.reward_points * lot : null;
-  const rr = book.risk_points && book.reward_points != null
-    ? book.reward_points / book.risk_points : null;
+  const long = book.side === "LONG";
+  // At the levels: H4-H3 against H5-H4 (sell: L3-L4 against L4-L5).
+  const plan = long
+    ? { risk: lv.h4 - lv.h3, reward: lv.h5 - lv.h4 }
+    : { risk: lv.l3 - lv.l4, reward: lv.l4 - lv.l5 };
   const open = book.state === "OPEN";
   return (
     <div className="min-w-0 space-y-3">
@@ -221,12 +232,22 @@ function SignalTicket({ book }: { book: CamarillaBook }) {
           <Field label="Planned exit">
             {hhmm(book.flat_at)} if neither is hit
           </Field>
-          <Field label="Risk / reward">
-            {formatNum(book.risk_points, 0)} / {formatNum(book.reward_points, 0)} pts
+          <Field label="Risk / reward planned">
+            {formatNum(plan.risk, 1)} / {formatNum(plan.reward, 1)} pts
             <div className="text-xs text-muted-foreground">
-              {formatINR(riskInr)} / {formatINR(rewardInr)}
-              {rr != null ? ` · ${formatNum(rr, 2)}R` : ""}
+              {formatNum(plan.reward / plan.risk, 2)}R if entered exactly at {long ? "H4" : "L4"}
             </div>
+          </Field>
+          <Field label="Risk / reward from entry">
+            {enteredPastStop(book) ? "past stop" : (
+              <>
+                {formatNum(book.risk_points, 1)} / {formatNum(book.reward_points, 1)} pts
+                <div className="text-xs text-muted-foreground">
+                  {formatNum(entryR(book), 2)}R · {formatINR((book.risk_points ?? 0) * book.lot)} /{" "}
+                  {formatINR((book.reward_points ?? 0) * book.lot)}
+                </div>
+              </>
+            )}
           </Field>
           <Field label={open ? `Open P&L (${hhmm(book.last_hhmm)})` : `Exit ${hhmm(book.exit_hhmm)}`}>
             {!open && (
@@ -446,7 +467,7 @@ export function CamarillaPage() {
           <p className="text-sm text-muted-foreground">
             5-minute close beyond H4/L4 → 1 lot front-month future · stop H3/L3 · target
             H5/L5 · flat 15:20 · one trade a day per underlying · BANKNIFTY not entered more
-            than 0.2% beyond the trigger
+            than 0.2% beyond the trigger, stocks not below 1R from the entry price
           </p>
         </div>
         {today && (
@@ -554,6 +575,7 @@ export function CamarillaPage() {
                 <TableHead className="text-right">Entry (fut)</TableHead>
                 <TableHead className="text-right">Stop</TableHead>
                 <TableHead className="text-right">Target</TableHead>
+                <TableHead className="text-right">R at entry</TableHead>
                 <TableHead>Planned exit</TableHead>
                 <TableHead className="text-right">Exit (fut)</TableHead>
                 <TableHead>Reason</TableHead>
@@ -564,7 +586,7 @@ export function CamarillaPage() {
             <TableBody>
               {history.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={12} className="text-center text-muted-foreground">
+                  <TableCell colSpan={13} className="text-center text-muted-foreground">
                     No signals recorded yet.
                   </TableCell>
                 </TableRow>
@@ -583,6 +605,9 @@ export function CamarillaPage() {
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{formatNum(b.stop, 1)}</TableCell>
                   <TableCell className="text-right tabular-nums">{formatNum(b.target, 1)}</TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {enteredPastStop(b) ? "past stop" : formatNum(entryR(b), 2)}
+                  </TableCell>
                   <TableCell>{b.entry_fut != null ? hhmm(b.flat_at) : "—"}</TableCell>
                   <TableCell className="text-right tabular-nums">
                     {b.exit_fut != null ? `${formatNum(b.exit_fut, 1)} (${hhmm(b.exit_hhmm)})` : "—"}
