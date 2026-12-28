@@ -148,3 +148,19 @@ def test_fifty_stocks_stay_readable(cache):
     assert {g.underlying: g.sessions for g in r.gates}["SBIN"] == 0
     assert [(g.underlying, g.trades, g.verdict) for g in r.totals] == [
         ("Indexes", 1, ""), ("Stocks", 1, "")]
+
+
+def test_the_ma_label_is_shown_and_a_bad_labels_file_hides_only_the_label(cache):
+    rp.append_ledger(_trade("2026-12-24", LV.h5 + 1, 24500.0), LOG)
+    assert cr.camarilla_paper().history[0].ma is None
+    path = cache / cr.MA_LABELS_NAME
+    path.write_text(json.dumps({"2026-12-24:NIFTY": {"ma": "agrees", "gap": 0.004}}))
+    assert cr.camarilla_paper().history[0].ma == "agrees"
+    path.write_text("{broken")
+    r = cr.camarilla_paper()
+    assert r.history[0].ma is None and r.history[0].net_inr is not None
+
+
+def test_the_page_reads_the_file_the_labeller_writes():
+    from runners import label_camarilla_ma as lm
+    assert lm.LABELS_NAME == cr.MA_LABELS_NAME

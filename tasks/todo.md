@@ -1,3 +1,18 @@
+# Camarilla paper: MA-momentum label — 2026-12-28
+
+Owner approved: record, never act on, whether MA momentum agreed with each signal.
+
+- [x] `runners/label_camarilla_ma.py`: labels the ledger's signals after the close, in
+      its own file; past signals are backfilled by the same code.
+- [x] Runner calls it last, after the books and state are saved; failure is logged only.
+- [x] Page: "MA trend" column in the signal list.
+- [x] Review fixes: wait for 15:45 (shared Kotak quota), one short request per signal
+      (30-day limit), save after each label, a damaged row stops only itself.
+- Why only a label: on train (stocks, 1R or more) agreeing trades made -5.2 bp after
+  costs (921 trades, se 3.8) against -9.1 bp for all, still a loss, and the best of
+  several versions tried. With BANKNIFTY's windows -8.2 bp.
+- Judge it on signals from 2026-12-29 on: 8-24 December was in the replay already seen.
+
 # Camarilla paper: 1R minimum for stocks, planned vs actual R — 2026-12-28
 
 Owner: risk/reward should read H4-H3 against H5-H4 (sell: L3-L4 against L4-L5), and

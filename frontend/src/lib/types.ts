@@ -947,6 +947,8 @@ export type CamarillaBook = {
   last_fut: number | null;
   last_hhmm: number | null;
   note: string;
+  /** Did MA momentum agree with the signal? Written after the close; not a rule. */
+  ma: "agrees" | "neutral" | "against" | string | null;
 };
 
 export type CamarillaGate = {

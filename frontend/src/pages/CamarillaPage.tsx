@@ -564,6 +564,10 @@ export function CamarillaPage() {
         <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
           All signals
         </h2>
+        <p className="text-xs text-muted-foreground">
+          MA trend: did MA momentum (34 against 53 five-minute closes, 0.255% buffer) point the
+          same way at the signal? Recorded after the close for the review; it does not decide trades.
+        </p>
         <div className="overflow-x-auto rounded-md border border-border">
           <Table>
             <TableHeader>
@@ -576,6 +580,7 @@ export function CamarillaPage() {
                 <TableHead className="text-right">Stop</TableHead>
                 <TableHead className="text-right">Target</TableHead>
                 <TableHead className="text-right">R at entry</TableHead>
+                <TableHead>MA trend</TableHead>
                 <TableHead>Planned exit</TableHead>
                 <TableHead className="text-right">Exit (fut)</TableHead>
                 <TableHead>Reason</TableHead>
@@ -586,7 +591,7 @@ export function CamarillaPage() {
             <TableBody>
               {history.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={13} className="text-center text-muted-foreground">
+                  <TableCell colSpan={14} className="text-center text-muted-foreground">
                     No signals recorded yet.
                   </TableCell>
                 </TableRow>
@@ -608,6 +613,7 @@ export function CamarillaPage() {
                   <TableCell className="text-right tabular-nums">
                     {enteredPastStop(b) ? "past stop" : formatNum(entryR(b), 2)}
                   </TableCell>
+                  <TableCell>{b.ma ?? "—"}</TableCell>
                   <TableCell>{b.entry_fut != null ? hhmm(b.flat_at) : "—"}</TableCell>
                   <TableCell className="text-right tabular-nums">
                     {b.exit_fut != null ? `${formatNum(b.exit_fut, 1)} (${hhmm(b.exit_hhmm)})` : "—"}
