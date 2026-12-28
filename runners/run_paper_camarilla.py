@@ -104,6 +104,8 @@ NIFTY50_GROUP = "NIFTY50"
 NIFTY50_PATH = HERE / "market_data" / "nifty50_weights.csv"
 # Furthest an entry may be beyond H4/L4 (owner, 2026-12-24: BANKNIFTY only).
 MAX_ENTRY_SLIP = {"BANKNIFTY": 0.002}
+# Least reward/risk from the actual entry price (owner, 2026-12-28: stocks only).
+MIN_ENTRY_R_STOCKS = 1.0
 LEVEL_RETRY_MAX_S = 20           # wait after failures in a row: 2, 4, 8, 16, 20 s
 LEVEL_ATTEMPTS = 6               # per name on a network error, when other names do load
 PARTIAL_ATTEMPTS = 4             # per name on an answer without the whole previous session
@@ -149,6 +151,10 @@ def boundary_at_or_before(t: datetime) -> int:
 def add_minutes(hhmm: int, minutes: int) -> int:
     m = (hhmm // 100) * 60 + hhmm % 100 + minutes
     return (m // 60) * 100 + m % 60
+
+
+def min_entry_r(u: str) -> Optional[float]:
+    return None if u in INDEX_SPOT else MIN_ENTRY_R_STOCKS
 
 
 def previous_session(today: date, holidays) -> date:
@@ -532,7 +538,7 @@ def main(argv=None) -> int:
 
     for u, b in restored.items():                   # carry their own levels: never dropped
         books[u] = b
-        b.max_entry_slip = MAX_ENTRY_SLIP.get(u)
+        b.max_entry_slip, b.min_entry_r = MAX_ENTRY_SLIP.get(u), min_entry_r(u)
         if u not in contracts and b.state not in TERMINAL:
             problems[u] = (problems.get(u, "not resolved")
                            + "; today's restored book is kept but cannot be priced")
@@ -583,7 +589,8 @@ def main(argv=None) -> int:
             log.warning("%s: previous session %s has %d of 75 regular bars; H/L from those",
                         u, prev, n)
         books[u] = BreakoutBook(u, today.isoformat(), lv, c["lot"], fut_symbol=c["fut_symbol"],
-                                max_entry_slip=MAX_ENTRY_SLIP.get(u))
+                                max_entry_slip=MAX_ENTRY_SLIP.get(u),
+                                min_entry_r=min_entry_r(u))
         seen[u] = PRE_OPEN
         log.info("%s levels from %s: L5 %.1f L4 %.1f L3 %.1f C %.1f H3 %.1f H4 %.1f H5 %.1f; "
                  "future %s lot %d", u, prev, lv.l5, lv.l4, lv.l3, lv.c, lv.h3, lv.h4, lv.h5,

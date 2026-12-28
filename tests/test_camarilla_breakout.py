@@ -238,3 +238,35 @@ def test_a_split_is_not_traded_even_when_the_first_quote_is_stale():
     normal = _book()
     normal.on_bar_close(920, LV.c * 1.05)           # a real gap up is still a signal
     assert normal.state == cb.PENDING
+
+
+# --- minimum reward/risk (owner, 2026-12-28: stocks, 1R) --------------------------
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_an_entry_below_the_minimum_r_is_skipped(side):
+    """1R is where the entry is halfway between stop and target."""
+    stop, target = (LV.h3, LV.h5) if side == "LONG" else (LV.l3, LV.l5)
+    mid, step = (stop + target) / 2, (1 if side == "LONG" else -1)
+    for px, state in ((mid - step, cb.OPEN), (mid, cb.OPEN), (mid + step, cb.SKIPPED),
+                      (target + 5 * step, cb.SKIPPED)):       # already past the target
+        b = _book(min_entry_r=1.0)
+        b.on_bar_close(1000, px)
+        b.on_price(1000, px, px + 100)
+        assert (b.side, b.state) == (side, state), px
+        assert (b.entry_fut is None) is (state == cb.SKIPPED)
+    assert "minimum 1R" in b.note
+
+
+def test_measured_at_the_levels_the_rule_would_never_skip():
+    """Why the entry price is used: at H4/L4 every session offers over 1.6R."""
+    for h, l, c in ((101, 100, 100), (101, 100, 101), (150, 100, 120), (24200, 24000, 24100)):
+        lv = cb.camarilla(float(h), float(l), float(c))
+        assert (lv.h5 - lv.h4) / (lv.h4 - lv.h3) > 1.6
+        assert (lv.l4 - lv.l5) / (lv.l3 - lv.l4) > 1.6
+
+
+def test_without_a_minimum_a_late_entry_is_taken_as_backtested():
+    b = _book()
+    b.on_bar_close(1000, LV.h5 - 1)
+    b.on_price(1000, LV.h5 - 1, LV.h5 + 99)
+    assert b.state == cb.OPEN

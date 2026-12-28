@@ -1,3 +1,18 @@
+# Camarilla paper: 1R minimum for stocks, planned vs actual R — 2026-12-28
+
+Owner: risk/reward should read H4-H3 against H5-H4 (sell: L3-L4 against L4-L5), and
+no stock entry below 1R.
+
+- The page showed R from the actual entry; it now shows both. On 12-28 DRREDDY
+  was bought past its own H5: 1.64R planned, -0.36R from the entry.
+- The minimum uses the actual entry price. At the levels R is 1.64-1.70 for every
+  name, so it would never skip. Stocks only; skipped for the day, not re-tried.
+- It is not a fix for the strategy: on the 11,493 train trades, those under 1R
+  made +1.45 bp before costs and those at 1R or more +1.41 bp; both lose about 9 bp
+  after today's costs. It cuts 38% of the trades, and so of the paper loss.
+- The record changes meaning on the day this deploys: compare before and after
+  separately when reviewing the stocks.
+
 # Review of PR #39 — 2026-12-27
 
 Checked on the host: 27 of 27 splits match NSE's F&O lot changes, none missing;

@@ -486,18 +486,31 @@ def _play(monkeypatch, tmp_path, session, pages=None):
 
 
 def test_a_whole_session_applies_the_limit_to_banknifty_only(monkeypatch, tmp_path):
-    """Both break out 0.4% beyond H4 at 10:00: BANKNIFTY is skipped, TCS is
-    entered as backtested and rides to 15:20. NIFTY never signals."""
+    """Both indexes break out 0.35% beyond H4 at 10:00: BANKNIFTY is skipped,
+    NIFTY is entered as backtested and rides to 15:20. TCS never signals."""
     def path(u, hhmm):
-        return LV.c if u == "NIFTY" or hhmm < 1000 else 24210.0 * 1.0035
+        return LV.c if u == "TCS" or hhmm < 1000 else 24210.0 * 1.0035
 
     s = _Session(path)
     rc, books, n = _play(monkeypatch, tmp_path, s)
     assert rc == 0 and n == 3
     assert books["BANKNIFTY"]["state"] == "SKIPPED" and "limit 0.20%" in books["BANKNIFTY"]["note"]
-    assert books["TCS"]["state"] == "CLOSED" and books["TCS"]["entry_hhmm"] == 1000
-    assert books["TCS"]["exit_reason"] == "TIME" and books["TCS"]["exit_hhmm"] == 1520
-    assert books["NIFTY"]["state"] == "NO_SIGNAL"
+    assert books["NIFTY"]["state"] == "CLOSED" and books["NIFTY"]["entry_hhmm"] == 1000
+    assert books["NIFTY"]["exit_reason"] == "TIME" and books["NIFTY"]["exit_hhmm"] == 1520
+    assert books["TCS"]["state"] == "NO_SIGNAL"
+
+
+def test_a_whole_session_applies_the_minimum_r_to_stocks_only(monkeypatch, tmp_path):
+    """Both close far beyond H4 at 10:00, under 1R from there: the stock is
+    skipped, NIFTY is entered."""
+    late = (LV.h3 + LV.h5) / 2 + 5
+
+    def path(u, hhmm):
+        return LV.c if u == "BANKNIFTY" or hhmm < 1000 else late
+
+    rc, books, _ = _play(monkeypatch, tmp_path, _Session(path))
+    assert rc == 0 and books["NIFTY"]["entry_hhmm"] == 1000
+    assert books["TCS"]["state"] == "SKIPPED" and "minimum 1R" in books["TCS"]["note"]
 
 
 def test_a_quote_outage_books_the_stop_once_from_history(monkeypatch, tmp_path):
