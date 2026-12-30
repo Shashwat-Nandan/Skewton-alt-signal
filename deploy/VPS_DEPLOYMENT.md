@@ -506,7 +506,7 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --forc
 
 **Entry limit:** BANKNIFTY is not entered more than 0.2% beyond H4/L4 (`MAX_ENTRY_SLIP`, owner 2026-12-24); the signal is recorded as SKIPPED. No other name has that limit.
 
-**Minimum reward/risk:** a stock is not entered below 1R, measured from the price it would fill at (`MIN_ENTRY_R_STOCKS`, owner 2026-12-28), nor when that price is already past the stop; also recorded as SKIPPED. NIFTY and BANKNIFTY have no minimum.
+**Minimum reward/risk:** no name is entered below 1R, measured from the price it would fill at (`MIN_ENTRY_R`; owner: stocks 2026-12-28, NIFTY and BANKNIFTY 2026-12-30), nor when that price is already past the stop; also recorded as SKIPPED.
 
 **MA trend label:** after the day is settled and saved, the runner waits until 15:45 (the live runners share the Kotak quota; `done` in the state file does not mean the process has exited) and records whether MA momentum (`strategies/ma_momentum.py`, NIFTY windows, buffer as a share of price) agreed with each signal, in `data_cache/camarilla_paper_ma_labels.json` (owner 2026-12-28, for the review only: no trade depends on it, and a failure leaves the run's result unchanged). A signal with incomplete history is retried at the end of the next session, or by hand (refused 09:00-15:45 on a weekday): `TZ=Asia/Kolkata .venv/bin/python -m runners.label_camarilla_ma`.
 

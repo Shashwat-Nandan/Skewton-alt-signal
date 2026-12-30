@@ -240,7 +240,7 @@ def test_a_split_is_not_traded_even_when_the_first_quote_is_stale():
     assert normal.state == cb.PENDING
 
 
-# --- minimum reward/risk (owner, 2026-12-28: stocks, 1R) --------------------------
+# --- minimum reward/risk (owner: stocks 2026-12-28, indexes 2026-12-30) ---------
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_an_entry_below_the_minimum_r_is_skipped(side):
