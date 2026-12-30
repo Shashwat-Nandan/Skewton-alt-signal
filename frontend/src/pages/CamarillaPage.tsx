@@ -112,6 +112,26 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
+/** A futures price with its spot level under it, so entry, stop and target compare
+ * like with like. A signal that was not entered has a spot level only. */
+function FutSpot({ fut, spot, at }: {
+  fut: number | null; spot: number | null; at?: number | null;
+}) {
+  if (fut == null) {
+    return spot == null ? <>—</> : (
+      <span className="whitespace-nowrap text-xs text-muted-foreground">
+        spot {formatNum(spot, 1)}
+      </span>
+    );
+  }
+  return (
+    <div className="whitespace-nowrap">
+      {formatNum(fut, 1)}{at != null && ` (${hhmm(at)})`}
+      <div className="text-xs text-muted-foreground">spot {formatNum(spot, 1)}</div>
+    </div>
+  );
+}
+
 /** Points the spot has moved in the trade's favour. The money is on the future,
  * whose gap to spot changes, so the two can have opposite signs. */
 function spotPoints(b: CamarillaBook): number | null {
@@ -218,15 +238,15 @@ function SignalTicket({ book }: { book: CamarillaBook }) {
             </div>
           </Field>
           <Field label={`Stop (${book.side === "LONG" ? "H3" : "L3"})`}>
-            <span className="text-rose-600">{formatNum(book.stop, 1)}</span> spot
+            ≈ <span className="text-rose-600">{formatNum(book.stop_fut, 1)}</span> fut
             <div className="text-xs text-muted-foreground">
-              ≈ {formatNum(book.stop_fut, 1)} fut
+              spot {formatNum(book.stop, 1)}
             </div>
           </Field>
           <Field label={`Target (${book.side === "LONG" ? "H5" : "L5"})`}>
-            <span className="text-emerald-600">{formatNum(book.target, 1)}</span> spot
+            ≈ <span className="text-emerald-600">{formatNum(book.target_fut, 1)}</span> fut
             <div className="text-xs text-muted-foreground">
-              ≈ {formatNum(book.target_fut, 1)} fut
+              spot {formatNum(book.target, 1)}
             </div>
           </Field>
           <Field label="Planned exit">
@@ -467,7 +487,7 @@ export function CamarillaPage() {
           <p className="text-sm text-muted-foreground">
             5-minute close beyond H4/L4 → 1 lot front-month future · stop H3/L3 · target
             H5/L5 · flat 15:20 · one trade a day per underlying · BANKNIFTY not entered more
-            than 0.2% beyond the trigger, stocks not below 1R from the entry price
+            than 0.2% beyond the trigger · nothing entered below 1R from the entry price
           </p>
         </div>
         {today && (
@@ -575,10 +595,10 @@ export function CamarillaPage() {
                 <TableHead>Date</TableHead>
                 <TableHead>Underlying</TableHead>
                 <TableHead>Side</TableHead>
-                <TableHead>Signal</TableHead>
+                <TableHead>Signal (spot)</TableHead>
                 <TableHead className="text-right">Entry (fut)</TableHead>
-                <TableHead className="text-right">Stop</TableHead>
-                <TableHead className="text-right">Target</TableHead>
+                <TableHead className="text-right">Stop (fut)</TableHead>
+                <TableHead className="text-right">Target (fut)</TableHead>
                 <TableHead className="text-right">R at entry</TableHead>
                 <TableHead>MA trend</TableHead>
                 <TableHead>Planned exit</TableHead>
@@ -606,17 +626,21 @@ export function CamarillaPage() {
                       ? `${hhmm(b.signal_hhmm)} @ ${formatNum(b.signal_close, 1)}` : "—"}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {b.entry_fut != null ? `${formatNum(b.entry_fut, 1)} (${hhmm(b.entry_hhmm)})` : "—"}
+                    <FutSpot fut={b.entry_fut} spot={b.entry_index} at={b.entry_hhmm} />
                   </TableCell>
-                  <TableCell className="text-right tabular-nums">{formatNum(b.stop, 1)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{formatNum(b.target, 1)}</TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    <FutSpot fut={b.stop_fut} spot={b.stop} />
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    <FutSpot fut={b.target_fut} spot={b.target} />
+                  </TableCell>
                   <TableCell className="text-right tabular-nums">
                     {enteredPastStop(b) ? "past stop" : formatNum(entryR(b), 2)}
                   </TableCell>
                   <TableCell>{b.ma ?? "—"}</TableCell>
                   <TableCell>{b.entry_fut != null ? hhmm(b.flat_at) : "—"}</TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {b.exit_fut != null ? `${formatNum(b.exit_fut, 1)} (${hhmm(b.exit_hhmm)})` : "—"}
+                    <FutSpot fut={b.exit_fut} spot={b.exit_index} at={b.exit_hhmm} />
                   </TableCell>
                   <TableCell>{b.exit_reason ?? (b.note || "—")}</TableCell>
                   <TableCell className={cn("whitespace-nowrap text-right", pnlClass(b.net_inr))}>
@@ -631,8 +655,9 @@ export function CamarillaPage() {
         <p className="text-xs text-muted-foreground">
           {data.history_total > data.history.length
             ? `Newest ${data.history.length} of ${data.history_total} rows. ` : ""}
-          Days without a signal are not listed. Stop and target are spot levels (the index, or the share price); the trade is the future,
-          so P&L follows the future and
+          Days without a signal are not listed. Stop and target act on the spot price (the
+          index, or the share price); their futures prices are estimates from the gap to spot at
+          the entry. The trade is the future, so P&L follows the future and
           can differ in sign from the spot move. Net is after brokerage, STT, charges and
           slippage.
         </p>

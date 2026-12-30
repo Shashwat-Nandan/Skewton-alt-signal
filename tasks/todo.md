@@ -1,3 +1,16 @@
+# Camarilla paper: 1R minimum for the indexes, one price basis in the table — 2026-12-30
+
+Owner: NIFTY looked entered beyond H5. It was not: the table put the futures entry
+(25,604) next to spot stop and target (H5 25,511; spot entry 25,425, 0.17% beyond H4).
+
+- [x] NIFTY and BANKNIFTY get the stocks' 1R minimum (that trade was 0.70R).
+      BANKNIFTY keeps its 0.2% limit.
+- [x] Table and trade card: futures prices, spot underneath.
+- Index trades 8-30 Dec: 1R or more 12 trades, +Rs 10,680; below 1R 8 trades, -Rs 17,598.
+  Too few to judge; on the stocks' backtest 1R changed nothing per trade.
+- The record changes meaning on the day this deploys: compare index trades before and
+  after separately at the review.
+
 # Futures stamp duty 0.003% -> 0.002% in the cost model — 2026-12-30
 
 Owner asked. `core/costs.py` charged futures buys the options rate.
