@@ -265,6 +265,29 @@ class TestCostHurdle:
         proposals = s.scan_and_propose()
         assert len(proposals) == 2
 
+    def test_cost_accuracy_fixes_do_not_move_the_live_hurdle(self):
+        """Real money: the 2026-06-19 exchange-charge and 2026-12-30 stamp-duty
+        corrections lower the booked cost, but how much edge a live entry needs
+        is a separate decision. The hurdle is written out here at the frozen
+        rates (exchange 0.02%, stamp 0.003%), so any later rate change that
+        reaches the gate fails, however small."""
+        s = _make_strategy(hedge_ratio=0.5, exit_z=0.5, min_edge_multiplier=1.5)
+        fut_a, fut_b = {"lot_size": 100}, {"lot_size": 50}
+        prices = {"AAA": 1000.0, "BBB": 2000.0}
+        turnover = 1000.0 * 100 + 2000.0 * 50           # both legs, one way
+        per_side = 0.0002 + 0.000001                    # exchange + SEBI
+        round_trip = (4 * 20 * 1.18                     # 4 orders, with GST
+                      + turnover * (2 * per_side * 1.18 # both sides, with GST
+                                    + 0.0005            # STT, sell
+                                    + 0.00003           # stamp, buy (frozen)
+                                    + 2 * 0.0002))      # slippage
+        # |z| - exit_z = 2, so the expected gain is 2 * std * 100 shares.
+        std = 1.5 * round_trip / 200
+        for scale, clears in ((0.9999, False), (1.0001, True)):
+            s._rolling_window_stats = lambda scale=scale: (0.0, std * scale)
+            assert s._expected_edge_passes_cost_hurdle(
+                -2.5, prices, 1, 1, fut_a, fut_b) is clears
+
 
 # ──────────────────────────────────────────────────────────
 # Entry logic

@@ -31,6 +31,7 @@ import pandas as pd
 from core.costs import (  # noqa: F401  (re-export)
     _FUT_EXCHANGE_RATE,
     _FUT_EXCHANGE_RATE_LEGACY,
+    _FUT_STAMP_RATE_LEGACY,
     estimate_transaction_cost,
 )
 from core.data_cache_io import find_tables, read_table

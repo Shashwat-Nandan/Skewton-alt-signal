@@ -1,3 +1,13 @@
+# Futures stamp duty 0.003% -> 0.002% in the cost model — 2026-12-30
+
+Owner asked. `core/costs.py` charged futures buys the options rate.
+
+- [x] Futures 0.002%, options unchanged at 0.003%.
+- [x] The live pair entry gate keeps the old rate, as it does for the 2026-06-19
+      exchange-charge fix: its hurdle does not move. Loosening it is a separate decision.
+- Everything else that prices futures (booked costs, paper books, the arbitrage,
+  calendar, Kalman and hedge gates, research) uses the correct rate: 0.1 bp less per buy.
+
 # Camarilla paper: MA-momentum label — 2026-12-28
 
 Owner approved: record, never act on, whether MA momentum agreed with each signal.
