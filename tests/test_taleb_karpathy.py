@@ -54,7 +54,7 @@ class TestTransactionCosts:
         turnover = 1000.0 * 1 * 25                       # 25,000
         buy = estimate_transaction_cost(1000.0, 1, 25, "BUY", instrument_type="FUT")
         sell = estimate_transaction_cost(1000.0, 1, 25, "SELL", instrument_type="FUT")
-        stamp = turnover * 0.00003
+        stamp = turnover * 0.00002                       # futures, not the options 0.003%
         stt = (sell - buy) + stamp
         assert stt == pytest.approx(turnover * 0.0005)   # 0.050%
 
@@ -64,10 +64,10 @@ class TestTransactionCosts:
         # either rate, so pin the FULL cost here — this FAILS if someone reverts
         # the exchange rate. FUT BUY, turnover 25,000:
         #   brokerage 20 + exch 25000*0.000019=0.475 + sebi 0.025
-        #   + gst 0.18*(20+0.475+0.025)=3.69 + stamp 25000*0.00003=0.75
-        #   + slippage 25000*0.0002=5.0  = 29.94  (BUY → no STT)
+        #   + gst 0.18*(20+0.475+0.025)=3.69 + stamp 25000*0.00002=0.50
+        #   + slippage 25000*0.0002=5.0  = 29.69  (BUY → no STT)
         cost = estimate_transaction_cost(1000.0, 1, 25, "BUY", instrument_type="FUT")
-        assert cost == pytest.approx(29.94, abs=0.01)
+        assert cost == pytest.approx(29.69, abs=0.01)
 
     def test_legacy_fut_exchange_rate_override(self):
         # The pair-gate freeze mechanism: passing the legacy rate must yield a

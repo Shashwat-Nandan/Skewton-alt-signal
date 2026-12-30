@@ -8,6 +8,8 @@ zero-turnover guard.
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from core import costs
@@ -32,6 +34,20 @@ class TestReExportContract:
         pair gate's economics change without anyone deciding that."""
         assert tk._FUT_EXCHANGE_RATE == costs._FUT_EXCHANGE_RATE == 0.000019
         assert tk._FUT_EXCHANGE_RATE_LEGACY == costs._FUT_EXCHANGE_RATE_LEGACY == 0.0002
+
+    def test_stamp_duty_is_each_products_own_rate(self):
+        """Futures were charged the options rate until 2026-12-30, which
+        overstated every futures buy by 0.1 bp. ₹200/cr futures, ₹300/cr
+        options, on the buy side only; the futures override must not reach
+        an option order or a sell."""
+        cr = 1e7
+        def cost(kind, side="BUY", **kw):
+            return costs.estimate_transaction_cost(cr, 1, 1, side, kind, **kw)
+        assert cost("FUT") - cost("FUT", fut_stamp_rate=0.0) == pytest.approx(200.0)
+        # Options: sell - buy = STT - stamp, and STT is 0.15% (₹15,000/cr).
+        assert 15000.0 - (cost("OPT", "SELL") - cost("OPT")) == pytest.approx(300.0)
+        assert cost("OPT", fut_stamp_rate=0.5) == cost("OPT")
+        assert cost("FUT", "SELL", fut_stamp_rate=0.5) == cost("FUT", "SELL")
 
     def test_zero_and_negative_turnover_cost_nothing(self):
         """A zero- or negative-turnover order must cost exactly 0 — not the
@@ -108,7 +124,6 @@ class TestEquityCost:
     def test_unknown_product_raises(self):
         """A typo'd product must fail loud, not silently pick a cost model —
         a swing booked as intraday would understate STT 4x."""
-        import pytest
         with pytest.raises(ValueError):
             costs.estimate_equity_cost(100.0, 10, "BUY", "swing")
 

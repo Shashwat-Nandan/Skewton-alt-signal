@@ -25,6 +25,14 @@ from typing import Optional
 _FUT_EXCHANGE_RATE = 0.000019
 _FUT_EXCHANGE_RATE_LEGACY = 0.0002  # pre-fix value; live pair gate freeze only
 
+# Buy-side stamp duty (Indian Stamp Act schedule; zerodha.com/charge-list,
+# checked 2026-12-29): futures 0.002% (₹200/cr), options 0.003% (₹300/cr).
+# Futures were charged the options rate until 2026-12-30. The legacy value
+# exists for the same live pair gate freeze as the exchange rate above.
+_FUT_STAMP_RATE = 0.00002
+_FUT_STAMP_RATE_LEGACY = 0.00003
+_OPT_STAMP_RATE = 0.00003
+
 
 def estimate_transaction_cost(
     price: float, quantity: int, lot_size: int, transaction_type: str,
@@ -32,6 +40,7 @@ def estimate_transaction_cost(
     fut_exchange_rate: float = _FUT_EXCHANGE_RATE,
     stt_rate: Optional[float] = None,
     slippage_rate: Optional[float] = None,
+    fut_stamp_rate: float = _FUT_STAMP_RATE,
 ) -> float:
     """
     Estimate total transaction costs for an Indian options/futures order.
@@ -46,6 +55,7 @@ def estimate_transaction_cost(
         stt_rate: sell-side STT in place of the current rate below (a
             backtest of an earlier date). None keeps the current rate.
         slippage_rate: slippage in place of the default below. None keeps it.
+        fut_stamp_rate: buy-side stamp duty for futures (options ignore it).
 
     Returns:
         Total estimated cost in INR (always positive).
@@ -88,10 +98,10 @@ def estimate_transaction_cost(
     # GST: 18% on (brokerage + exchange charges + SEBI)
     gst = (brokerage + exchange_charges + sebi) * 0.18
 
-    # Stamp duty: 0.003% on buy side (same for both)
+    # Stamp duty: buy side only, 0.002% futures / 0.003% options
     stamp = 0.0
     if transaction_type == "BUY":
-        stamp = turnover * 0.00003
+        stamp = turnover * (fut_stamp_rate if instrument_type == "FUT" else _OPT_STAMP_RATE)
 
     # Slippage: futures are more liquid, lower slippage
     if slippage_rate is None:
