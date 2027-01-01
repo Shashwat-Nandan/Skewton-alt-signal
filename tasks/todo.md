@@ -6,7 +6,9 @@ Owner: trade CIPLA/SUNPHARMA live today as an exception. Its half-life is 5.9 da
 - [x] Dated file names one pair and a limit (at most the 7-day time stop). The pair is
       added after the normal picks; every other rule, the leg cap and --top still apply.
 - [x] Wrong date or invalid file: no exception, and the runner still starts.
-- [ ] Owner approves the merge and the restart of the live runner.
+- [x] Review fixes: pairs this runner holds count in the leg cap (the exception trade
+      itself on later days too); the file says paper or live and must match.
+- [x] Owner approved the merge, deploy and restart (1 Jan).
 
 # Camarilla paper: 1R minimum for the indexes, one price basis in the table — 2026-12-30
 

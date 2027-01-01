@@ -449,15 +449,21 @@ def halflife_exception_path(system: str) -> Path:
     return DATA_CACHE / f"pair_halflife_exception_{system}.json"
 
 
-def load_halflife_exception(system: str, today: date, max_holding_days: int,
+def load_halflife_exception(system: str, mode: str, today: date, max_holding_days: int,
                             log: logging.Logger) -> dict | None:
     """The operator's one-pair, one-day exception to the half-life limit:
-    {"date": "2027-01-01", "pair": ["CIPLA", "SUNPHARMA"], "max_half_life_days": 6}
+    {"mode": "live", "date": "2027-01-01", "pair": ["CIPLA", "SUNPHARMA"],
+     "max_half_life_days": 6}
 
     Only the half-life limit moves, only for that pair, only on that date. It
     lets the pair be opened today; if still held tomorrow it is managed to its
-    exit as an orphan, with no re-entry. Anything wrong with the file means no
-    exception, never a failed start: that would leave held pairs unmanaged."""
+    exit as an orphan, with no re-entry. An earlier date is returned with
+    `today` False, so a trade still held from it keeps counting toward the leg
+    cap. `mode` must match: the paper and live persistent runners share this
+    file, and an exception meant for paper must not open a live trade.
+
+    Anything wrong with the file means no exception, never a failed start:
+    that would leave held pairs unmanaged."""
     path = halflife_exception_path(system)
     if not path.exists():
         return None
@@ -471,20 +477,36 @@ def load_halflife_exception(system: str, today: date, max_holding_days: int,
         # Slower than the time stop, the trade is closed before it can revert.
         if not 0 < limit <= max_holding_days:
             raise ValueError(f"max_half_life_days must be in (0, {max_holding_days}]")
+        if raw["mode"] not in ("paper", "live"):
+            raise ValueError('mode must be "paper" or "live"')
     except Exception as e:  # noqa: BLE001 — see docstring
         log.error("Half-life exception IGNORED: %s is not valid (%s)", path.name, e)
         return None
-    if day != today:
-        log.info("Half-life exception for %s/%s is for %s, not today; ignored.", a, b, day)
+    if raw["mode"] != mode:
+        log.warning("Half-life exception for %s/%s is for %s, not %s; ignored.",
+                    a, b, raw["mode"], mode)
         return None
-    return {"pair": pair_id(a, b), "max_half_life_days": limit}
+    if day != today:
+        log.info("Half-life exception for %s/%s is for %s, not today; no entry.", a, b, day)
+        if day > today:
+            return None
+    return {"pair": pair_id(a, b), "max_half_life_days": limit, "today": day == today}
+
+
+def held_pairs(prior_state: Dict[str, Dict]) -> set:
+    """pair_id of every pair this runner holds (an open position or stray legs)."""
+    return {pair_id(*key.split("/")) for key, blob in prior_state.items()
+            if blob.get("state", {}).get("position", "FLAT") != "FLAT"
+            or blob.get("state", {}).get("legs")}
 
 
 def admit_halflife_exception(annotated: pd.DataFrame, exception: dict, top: int,
                              pvalue_ceiling: float, seed_leg_count: dict | None,
-                             log: logging.Logger) -> None:
+                             held: set, log: logging.Logger) -> None:
     """Add the excepted pair after the normal picks (so it displaces none of
-    them) if the half-life limit is the ONLY rule it fails. Edits in place."""
+    them) if the half-life limit is the ONLY rule it fails. `held` is this
+    runner's own book: a pair held outside today's picks uses up its symbols'
+    leg cap too. Edits in place."""
     name = "/".join(sorted(exception["pair"]))
     limit = exception["max_half_life_days"]
     row = annotated[[pair_id(a, b) == exception["pair"] for a, b in
@@ -502,6 +524,9 @@ def admit_halflife_exception(annotated: pd.DataFrame, exception: dict, top: int,
     legs = Counter(seed_leg_count or {})
     legs.update(picked["symbol_a"])
     legs.update(picked["symbol_b"])
+    picked_ids = {pair_id(a, b) for a, b in zip(picked["symbol_a"], picked["symbol_b"])}
+    for other in held - picked_ids - {exception["pair"]}:
+        legs.update(other)
     problem = None
     if not c["correlation"] >= QUALITY_MIN_CORR:
         problem = f"correlation {c['correlation']:.3f}"
@@ -518,7 +543,7 @@ def admit_halflife_exception(annotated: pd.DataFrame, exception: dict, top: int,
         return
     annotated.loc[idx, "processing_rank"] = len(picked) + 1
     annotated.loc[idx, "skip_reason"] = ""
-    log.warning("HALF-LIFE EXCEPTION (operator, today only): %s admitted at %.1fd; "
+    log.warning("HALF-LIFE EXCEPTION (owner, today only): %s admitted at %.1fd; "
                 "the limit is %.1fd.", name, c["half_life_days"], QUALITY_MAX_HALFLIFE)
 
 
@@ -532,15 +557,21 @@ def select_pairs_or_manage_only(args, log: logging.Logger, *,
     unreadable list still fails, and that alert fires. Either kept session pages
     the operator: it can go on for days with nothing else saying so."""
     try:
+        exception = load_halflife_exception(args.system, args.mode, datetime.now().date(),
+                                            args.max_holding_days, log)
+        held = held_pairs(load_prior_state(args.system, log)) if exception else set()
+        if exception and not exception["today"]:
+            if exception["pair"] in held:
+                seed_leg_count = Counter(seed_leg_count or {})
+                seed_leg_count.update(exception["pair"])
+            exception = None
         return select_pairs(args.top, log,
                             candidates_path=Path(args.candidates),
                             max_age_days=args.max_csv_age_days,
                             max_pvalue=args.quality_max_pvalue,
                             seed_leg_count=seed_leg_count,
                             reentry_pairs=reentry_pairs,
-                            halflife_exception=load_halflife_exception(
-                                args.system, datetime.now().date(),
-                                args.max_holding_days, log))
+                            halflife_exception=exception, held=held)
     # ValueError covers a truncated CSV (pandas' EmptyDataError, ParserError);
     # KeyError a missing column.
     except (FileNotFoundError, RuntimeError, ValueError, KeyError) as e:
@@ -564,7 +595,8 @@ def select_pairs(top: int, log: logging.Logger,
                  max_pvalue: float | None = None,
                  seed_leg_count: dict[str, int] | None = None,
                  reentry_pairs: set | None = None,
-                 halflife_exception: dict | None = None) -> pd.DataFrame:
+                 halflife_exception: dict | None = None,
+                 held: set = frozenset()) -> pd.DataFrame:
     """Pick up to `top` pairs from pair_candidates.csv via four layered passes:
 
       1) Tradeable hedge ratio: β > 0 and |β| ∈ [HEDGE_RATIO_MIN,
@@ -652,7 +684,7 @@ def select_pairs(top: int, log: logging.Logger,
         admit_halflife_exception(
             annotated, halflife_exception, top,
             QUALITY_MAX_PVALUE if max_pvalue is None else max_pvalue,
-            seed_leg_count, log)
+            seed_leg_count, held, log)
     picks = (
         annotated[annotated["processing_rank"].notna()]
         .sort_values("processing_rank")

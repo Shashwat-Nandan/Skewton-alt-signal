@@ -1024,11 +1024,12 @@ limit for one session, write `data_cache/pair_halflife_exception_<system>.json`
 and start (or restart) that runner:
 
 ```
-{"date": "2027-01-01", "pair": ["CIPLA", "SUNPHARMA"], "max_half_life_days": 6}
+{"mode": "live", "date": "2027-01-01", "pair": ["CIPLA", "SUNPHARMA"], "max_half_life_days": 6}
 ```
 
-Every other rule still applies. The file is ignored on any other date, and if it
-is invalid. A position still held the next day is managed to its exit, without
+Every other rule still applies. It admits nothing on any other date, for the other
+mode (paper and live share the file), or if it is invalid. Leave it in place until
+the trade is closed: it keeps a held trade counted in the leg cap. A position still held the next day is managed to its exit, without
 re-entry. Real money on the live runner: owner's decision each time.
 
 **Cutover steps (in order):**
