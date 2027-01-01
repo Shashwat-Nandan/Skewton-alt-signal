@@ -1,3 +1,13 @@
+# One-pair, one-day half-life exception for the pair runner — 2027-01-01
+
+Owner: trade CIPLA/SUNPHARMA live today as an exception. Its half-life is 5.9 days
+(limit 5.0); it passes every other rule.
+
+- [x] Dated file names one pair and a limit (at most the 7-day time stop). The pair is
+      added after the normal picks; every other rule, the leg cap and --top still apply.
+- [x] Wrong date or invalid file: no exception, and the runner still starts.
+- [ ] Owner approves the merge and the restart of the live runner.
+
 # Camarilla paper: 1R minimum for the indexes, one price basis in the table — 2026-12-30
 
 Owner: NIFTY looked entered beyond H5. It was not: the table put the futures entry

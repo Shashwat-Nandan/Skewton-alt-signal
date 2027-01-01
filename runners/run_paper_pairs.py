@@ -39,6 +39,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -444,6 +445,83 @@ def alert_operator(log: logging.Logger, text: str) -> None:
         log.error("Telegram alert failed to send (%s)", type(e).__name__)
 
 
+def halflife_exception_path(system: str) -> Path:
+    return DATA_CACHE / f"pair_halflife_exception_{system}.json"
+
+
+def load_halflife_exception(system: str, today: date, max_holding_days: int,
+                            log: logging.Logger) -> dict | None:
+    """The operator's one-pair, one-day exception to the half-life limit:
+    {"date": "2027-01-01", "pair": ["CIPLA", "SUNPHARMA"], "max_half_life_days": 6}
+
+    Only the half-life limit moves, only for that pair, only on that date. It
+    lets the pair be opened today; if still held tomorrow it is managed to its
+    exit as an orphan, with no re-entry. Anything wrong with the file means no
+    exception, never a failed start: that would leave held pairs unmanaged."""
+    path = halflife_exception_path(system)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text())
+        day = date.fromisoformat(raw["date"])
+        a, b = raw["pair"]
+        limit = float(raw["max_half_life_days"])
+        if not (isinstance(a, str) and isinstance(b, str) and a != b):
+            raise ValueError("pair must be two different symbols")
+        # Slower than the time stop, the trade is closed before it can revert.
+        if not 0 < limit <= max_holding_days:
+            raise ValueError(f"max_half_life_days must be in (0, {max_holding_days}]")
+    except Exception as e:  # noqa: BLE001 — see docstring
+        log.error("Half-life exception IGNORED: %s is not valid (%s)", path.name, e)
+        return None
+    if day != today:
+        log.info("Half-life exception for %s/%s is for %s, not today; ignored.", a, b, day)
+        return None
+    return {"pair": pair_id(a, b), "max_half_life_days": limit}
+
+
+def admit_halflife_exception(annotated: pd.DataFrame, exception: dict, top: int,
+                             pvalue_ceiling: float, seed_leg_count: dict | None,
+                             log: logging.Logger) -> None:
+    """Add the excepted pair after the normal picks (so it displaces none of
+    them) if the half-life limit is the ONLY rule it fails. Edits in place."""
+    name = "/".join(sorted(exception["pair"]))
+    limit = exception["max_half_life_days"]
+    row = annotated[[pair_id(a, b) == exception["pair"] for a, b in
+                     zip(annotated["symbol_a"], annotated["symbol_b"])]]
+    if len(row) != 1:
+        log.warning("Half-life exception for %s not used: %d rows in today's list",
+                    name, len(row))
+        return
+    idx, c = row.index[0], row.iloc[0]
+    if c["skip_reason"] != "quality":
+        log.warning("Half-life exception for %s not used: it is %s", name,
+                    c["skip_reason"] or "already selected")
+        return
+    picked = annotated[annotated["processing_rank"].notna()]
+    legs = Counter(seed_leg_count or {})
+    legs.update(picked["symbol_a"])
+    legs.update(picked["symbol_b"])
+    problem = None
+    if not c["correlation"] >= QUALITY_MIN_CORR:
+        problem = f"correlation {c['correlation']:.3f}"
+    elif not c["coint_pvalue"] <= pvalue_ceiling:
+        problem = f"p-value {c['coint_pvalue']:.3f}"
+    elif not 0 < c["half_life_days"] <= limit:
+        problem = f"half-life {c['half_life_days']:.1f}d is over the exception's {limit:.1f}d"
+    elif max(legs[c["symbol_a"]], legs[c["symbol_b"]]) >= LEG_CONCENTRATION_CAP:
+        problem = "leg-concentration cap reached"
+    elif len(picked) >= top:
+        problem = f"all {top} places are taken"
+    if problem:
+        log.warning("Half-life exception for %s not used: %s", name, problem)
+        return
+    annotated.loc[idx, "processing_rank"] = len(picked) + 1
+    annotated.loc[idx, "skip_reason"] = ""
+    log.warning("HALF-LIFE EXCEPTION (operator, today only): %s admitted at %.1fd; "
+                "the limit is %.1fd.", name, c["half_life_days"], QUALITY_MAX_HALFLIFE)
+
+
 def select_pairs_or_manage_only(args, log: logging.Logger, *,
                                 seed_leg_count: dict[str, int] | None,
                                 reentry_pairs: set) -> pd.DataFrame:
@@ -459,7 +537,10 @@ def select_pairs_or_manage_only(args, log: logging.Logger, *,
                             max_age_days=args.max_csv_age_days,
                             max_pvalue=args.quality_max_pvalue,
                             seed_leg_count=seed_leg_count,
-                            reentry_pairs=reentry_pairs)
+                            reentry_pairs=reentry_pairs,
+                            halflife_exception=load_halflife_exception(
+                                args.system, datetime.now().date(),
+                                args.max_holding_days, log))
     # ValueError covers a truncated CSV (pandas' EmptyDataError, ParserError);
     # KeyError a missing column.
     except (FileNotFoundError, RuntimeError, ValueError, KeyError) as e:
@@ -482,7 +563,8 @@ def select_pairs(top: int, log: logging.Logger,
                  *,
                  max_pvalue: float | None = None,
                  seed_leg_count: dict[str, int] | None = None,
-                 reentry_pairs: set | None = None) -> pd.DataFrame:
+                 reentry_pairs: set | None = None,
+                 halflife_exception: dict | None = None) -> pd.DataFrame:
     """Pick up to `top` pairs from pair_candidates.csv via four layered passes:
 
       1) Tradeable hedge ratio: β > 0 and |β| ∈ [HEDGE_RATIO_MIN,
@@ -566,6 +648,11 @@ def select_pairs(top: int, log: logging.Logger,
         ranked_out = annotated[annotated["skip_reason"] == "cutoff"]
         reentry_pairs.update(pair_id(a, b) for a, b in
                              zip(ranked_out["symbol_a"], ranked_out["symbol_b"]))
+    if halflife_exception is not None:
+        admit_halflife_exception(
+            annotated, halflife_exception, top,
+            QUALITY_MAX_PVALUE if max_pvalue is None else max_pvalue,
+            seed_leg_count, log)
     picks = (
         annotated[annotated["processing_rank"].notna()]
         .sort_values("processing_rank")

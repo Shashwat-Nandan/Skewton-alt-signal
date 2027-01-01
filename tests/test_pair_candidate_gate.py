@@ -181,7 +181,7 @@ def _manage_only(monkeypatch, tmp_path, prior, csv_text=None):
     if csv_text is not None:
         path.write_text(csv_text)
     args = SimpleNamespace(top=3, candidates=str(path), max_csv_age_days=0,
-                           quality_max_pvalue=None, system="persistent")
+                           quality_max_pvalue=None, system="persistent", max_holding_days=7)
     picks = r.select_pairs_or_manage_only(args, logging.getLogger("t"), seed_leg_count=None,
                                           reentry_pairs=set())
     return picks, alerts
