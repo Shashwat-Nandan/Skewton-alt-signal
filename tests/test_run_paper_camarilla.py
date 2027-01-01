@@ -408,7 +408,8 @@ class _Session:
         self.history_fails = lambda name, t: False
         self.volume = lambda u, hhmm: 100
         self.wick = {}                # {(u, bar close): (high, low)} no quote ever shows
-        self.lag_s = 0                # how late a finished bar reaches the history
+        self.lag_s = 0                # how far the history is behind the clock
+        self.forming_volume = 1       # of the bar not finished yet
         self.vwap_calls = []
 
     def sleep(self, seconds):
@@ -448,8 +449,9 @@ class _Session:
                                1100: (24100, 24100, 24000, 24100)} if d == PREV else {}
                            ).itertuples():
                 if d == TODAY:
-                    if b.hhmm > rp.hhmm_of(self.t - rp.timedelta(seconds=self.lag_s)):
-                        continue
+                    upto = rp.hhmm_of(self.t - rp.timedelta(seconds=self.lag_s))
+                    if b.start > upto:
+                        continue            # a bar still forming is listed, as Kotak does
                     px = self.path(self.names[token], b.hhmm)
                     o = h = l = c = px
                     h, l = self.wick.get((self.names[token], b.hhmm), (h, l))
@@ -457,7 +459,8 @@ class _Session:
                     o, h, l, c = b.open, b.high, b.low, b.close
                 rows.append({"date": f"{d}T{b.start // 100:02d}:{b.start % 100:02d}:00+05:30",
                              "open": o, "high": h, "low": l, "close": c,
-                             "volume": self.volume(self.names[token], b.hhmm)})
+                             "volume": self.volume(self.names[token], b.hhmm)
+                             if d == PREV or b.hhmm <= upto else self.forming_volume})
         return rows
 
 
@@ -723,7 +726,7 @@ def _candles(rows, day=TODAY):
 
 def test_the_vwap_is_todays_only_volume_weighted_and_15_minutes_apart():
     bars = [(915, 100.0, 10), (920, 200.0, 30), (925, 100.0, 0), (930, 300.0, 40), (935, 300.0, 0),
-            (940, 300.0, 0), (945, 200.0, 80), (950, 999.0, 9)]
+            (940, 300.0, 0), (945, 200.0, 80), (950, 999.0, 9)]     # 09:50 is still forming
     got = rp.vwap_points(_candles([(1525, 5000.0, 99)], PREV) + _candles(bars), TODAY, 950)
     # To 09:50 (19000 + 16000) / 160; to 09:35 (1000 + 6000 + 12000) / 80; to 09:20 100.
     assert got == (pytest.approx(218.75), pytest.approx(237.5), 100.0)
@@ -732,10 +735,12 @@ def test_the_vwap_is_todays_only_volume_weighted_and_15_minutes_apart():
 def test_a_missing_bar_is_no_vwap_and_a_negative_volume_counts_as_zero():
     """Kotak sent -1,351,162 for one closing bar on 2026-12-30, which turned a
     3,440 VWAP into 3,786."""
-    full = [(s, 100.0, 10) for s in (915, 920, 925, 930, 935, 940)] + [(945, 110.0, 10)]
+    full = [(s, 100.0, 10) for s in (915, 920, 925, 930, 935, 940)] + [
+        (945, 110.0, 10), (950, 110.0, 1)]
     assert rp.vwap_points(_candles(full), TODAY, 950) is not None
     assert rp.vwap_points(_candles(full[:1] + full[2:]), TODAY, 950) is None    # a hole
-    assert rp.vwap_points(_candles(full[:-1]), TODAY, 950) is None              # signal bar not in
+    assert rp.vwap_points(_candles(full[:-2] + full[-1:]), TODAY, 950) is None  # signal bar not in
+    assert rp.vwap_points(_candles(full[:-1]), TODAY, 950) is None              # may still form
     bad = [full[0], (920, 500.0, -9), *full[2:]]
     assert rp.vwap_points(_candles(bad), TODAY, 950)[0] == pytest.approx(6100 / 60)
 
@@ -979,3 +984,68 @@ def test_a_halt_after_the_vwap_arrived_still_blocks_the_entry(monkeypatch, tmp_p
     _, books, _ = _play(monkeypatch, tmp_path, s)
     assert s.vwap_calls == [(2, 1000)] and books["TCS"]["vwap_signal"] is not None
     assert books["TCS"]["state"] == "MISSED" and "halted" in books["TCS"]["note"]
+
+
+def test_a_signal_bar_still_forming_in_the_history_is_not_used(monkeypatch, tmp_path):
+    """PR #44's second review: the history can be a little behind the clock, and
+    lists the unfinished bar. Its volume here would turn the decision round."""
+    def path(u, hhmm):
+        return LV.c if u != "TCS" or hhmm < 940 else LV.c + 90 if hhmm < 1000 else LV.h4 + 5
+
+    s = _Session(path)
+    s.volume = lambda u, hhmm: 1000 if hhmm == 945 else 10      # slowing, once 10:00 is final
+    s.forming_volume, s.lag_s = 100_000, 8
+    _, books, _ = _play(monkeypatch, tmp_path, s)
+    assert books["TCS"]["state"] == "SKIPPED" and len(s.vwap_calls) == 2
+
+
+def test_a_rate_limit_stops_every_vwap_call_for_a_while(monkeypatch, tmp_path):
+    """The live pair runners share the quota: 30 names each retrying on their own
+    clock kept the requests coming (PR #44's second review)."""
+    from core.broker.errors import BrokerNetworkError
+    s = _Session(lambda u, hhmm: LV.c if hhmm < (935 if u == "NIFTY" else 1000) else LV.h4 + 5)
+    s.names = ["NIFTY"] + [f"S{k}" for k in range(30)]
+    real, asked, quotes, quote = s.historical_data, [], [], s.quote
+
+    def limited(token, frm, to, interval, timeout=60):
+        if 1000 <= rp.hhmm_of(s.t) < 1005:
+            asked.append(s.t)
+            raise BrokerNetworkError("Kotak historical_data HTTP 429: too many requests")
+        return real(token, frm, to, interval)
+
+    s.historical_data = limited
+    s.quote = lambda keys, **k: (quotes.append(s.t), quote(keys, **k))[1]
+    _, books, _ = _play(monkeypatch, tmp_path, s)
+    assert len(asked) == 2
+    assert (asked[1] - asked[0]).total_seconds() >= rp.VWAP_BACKOFF_S
+    # And the quote polls keep their normal pace: no loop without a pause.
+    near = sorted({t for t in quotes if 1000 <= rp.hhmm_of(t) < 1002})     # 62 keys: 2 requests
+    assert min((b - a).total_seconds() for a, b in zip(near, near[1:])) >= 5
+    assert all(books[f"S{k}"]["state"] == "MISSED" for k in range(30))
+
+
+def test_a_stop_during_the_recheck_saves_what_was_rebooked_and_ends(monkeypatch, tmp_path):
+    """Otherwise the page shows an exit the ledger no longer has, for good: later
+    runs read the ledger only (PR #44's second review)."""
+    from runners import label_camarilla_ma as lm
+    monkeypatch.setattr(lm, "label_ledger", lambda *a: pytest.fail("the run was told to stop"))
+    s = _Session(lambda u, hhmm: LV.c if u != "TCS" and u != "INFY" or hhmm < 1000 else LV.h4 + 5)
+    s.names = ["NIFTY", "TCS", "INFY"]
+    s.wick = {(u, 1140): (LV.h4 + 5, LV.h3 - 1) for u in ("TCS", "INFY")}
+    real, calls = s.historical_data, []
+
+    def stop_at_the_second(*a, **k):
+        if rp.hhmm_of(s.t) >= 1545:
+            calls.append(a[0])
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+        return real(*a, **k)
+
+    s.historical_data = stop_at_the_second
+    rc, books, _ = _play(monkeypatch, tmp_path, s)
+    state = {b["underlying"]: b for b in json.loads(rp.STATE_PATH.read_text())["books"]}
+    assert rc == 0 and len(calls) == 2
+    assert sorted(b["exit_reason"] for u, b in state.items() if u != "NIFTY") == ["STOP", "TIME"]
+    for u in ("TCS", "INFY"):
+        assert (state[u]["exit_reason"], state[u]["exit_rechecked"]) == (
+            books[u]["exit_reason"], books[u]["exit_rechecked"])

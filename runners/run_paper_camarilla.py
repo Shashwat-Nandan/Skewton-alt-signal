@@ -32,7 +32,7 @@ Session:
      minutes, and by more than in the 15 before (owner, 2027-01-01). The volume comes from
      5-minute history, asked for once the signal is seen; the entry fills on the
      next poll after the answer. A few calls per poll, so open trades are still
-     watched. Not filled in VWAP_WAIT_S = MISSED, never entered unchecked.
+     watched; a rate-limit answer stops them for VWAP_BACKOFF_S. Not filled in VWAP_WAIT_S = MISSED, never entered unchecked.
   8. From 15:45 every exit is rechecked on the day's 5-minute highs and lows: a
      stop or target touched between two polls is rebooked at its level. A trade
      is marked "not rechecked" from its exit until then; one still marked (no
@@ -121,6 +121,7 @@ VWAP_WAIT_S = 90                 # a stock signal not filled this long after it 
 VWAP_RETRY_S = 10                # per name, between two history calls for it
 VWAP_BATCH = 3                   # history calls (1 s each) between two quote polls
 VWAP_TIMEOUT_S = 5               # per call: open trades are not priced meanwhile
+VWAP_BACKOFF_S = 60              # no VWAP calls after a 429: the live runners share the quota
 RECHECK_PASSES, RECHECK_WAIT_S = 3, 20   # after the close, for names without their bars
 RECHECK_DAYS = 10                # calendar days a trade not rechecked is taken up again
 LEVEL_RETRY_MAX_S = 20           # wait after failures in a row: 2, 4, 8, 16, 20 s
@@ -243,7 +244,9 @@ def needs_vwap_slope(u: str) -> bool:
 def vwap_points(candles: List[dict], today: date, signal: int
                 ) -> Optional[Tuple[float, float, float]]:
     """Today's VWAP at the ``signal`` close, one and two SLOPE_MINUTES earlier, or None
-    while any bar up to the signal is missing. Typical price times volume, from
+    while any bar up to the signal is missing or the next one is not there yet: Kotak
+    lists a bar while it still forms (seen 2027-01-01), so the signal's own bar is
+    known to be final only once the next has begun. Typical price times volume, from
     the 09:15 bar. Kotak sometimes sends a negative volume (seen on closing bars,
     2026-12-14, 21 and 30): counted as zero."""
     bars = {}
@@ -251,6 +254,8 @@ def vwap_points(candles: List[dict], today: date, signal: int
         t = pd.Timestamp(c["date"])
         if t.date() == today:
             bars[add_minutes(t.hour * 100 + t.minute, 5)] = c
+    if add_minutes(signal, 5) not in bars:
+        return None
     value = volume = 0.0
     at = {}
     for close in bar_closes(PRE_OPEN, signal):
@@ -749,10 +754,16 @@ def main(argv=None) -> int:
             # Today's own books, so the state file follows; earlier days' from the ledger.
             todo = [b for b in books.values() if b.state == CLOSED and b.exit_rechecked is False]
             todo += [b for b in not_rechecked(today) if b.day != today.isoformat()]
-            recheck_exits(todo, fetch_day, log, time.sleep)
-            write_state(today, books, contracts, problems, seen, "done", args.poll_seconds,
-                        halt_flags())
-        except (Exception, KeyboardInterrupt) as e:
+            try:
+                recheck_exits(todo, fetch_day, log, time.sleep)
+            finally:                    # the ledger may already hold some of them
+                write_state(today, books, contracts, problems, seen, "done",
+                            args.poll_seconds, halt_flags())
+        except KeyboardInterrupt:
+            log.warning("Stopped during the exit recheck: the rest stays marked for the "
+                        "next run, MA labels not written.")
+            return
+        except Exception as e:
             log.critical("exits not rechecked: %s: %s", type(e).__name__, e)
         try:
             label_ledger(client, spot_tokens, holidays, log, LEDGER_PATH, time.sleep)
@@ -789,6 +800,7 @@ def main(argv=None) -> int:
     absent: Dict[str, datetime] = {}                # first poll without a price
     signal_at: Dict[str, datetime] = {}             # when a stock's signal began to wait
     vwap_asked: Dict[str, datetime] = {}            # last call for its VWAP
+    vwap_paused = datetime.min                      # no VWAP calls until then (429)
 
     def note_change(b: BreakoutBook, before: str) -> None:
         if b.state != before:
@@ -811,13 +823,17 @@ def main(argv=None) -> int:
     def ask_vwaps(names: List[str]) -> bool:
         """Fetch the VWAP of up to VWAP_BATCH waiting signals, the longest unasked
         first, stopping at the first failed call: open trades are not priced while
-        this runs. True when the loop should poll again without a pause."""
+        this runs. A 429 stops them all for VWAP_BACKOFF_S. True when the loop
+        should poll again without a pause."""
+        nonlocal vwap_paused
         for u in names:
             signal_at.setdefault(u, datetime.now())
         never = datetime.min
 
         def ready() -> List[str]:
             t = datetime.now()
+            if t < vwap_paused:
+                return []
             return sorted((u for u in names if books[u].wants_vwap and (
                 u not in vwap_asked or (t - vwap_asked[u]).total_seconds() >= VWAP_RETRY_S)),
                 key=lambda u: vwap_asked.get(u, never))
@@ -832,6 +848,9 @@ def main(argv=None) -> int:
                     timeout=VWAP_TIMEOUT_S) or [], today, b.signal_hhmm)
             except Exception as e:
                 log.warning("%s: no VWAP yet: %s: %s", u, type(e).__name__, e)
+                if "429" in str(e):
+                    vwap_paused = datetime.now() + timedelta(seconds=VWAP_BACKOFF_S)
+                    log.warning("Kotak is rate-limiting: no VWAP calls for %d s", VWAP_BACKOFF_S)
                 break
             if got is None:
                 log.info("%s: no VWAP yet: today's bars are not complete to %04d", u, b.signal_hhmm)

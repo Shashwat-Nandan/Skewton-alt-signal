@@ -16,6 +16,9 @@ V(T) - V(T-15) above V(T-15) - V(T-30), and above zero (a sell is the mirror ima
 - [x] Review fixes (PR #44): VWAP calls in small batches with a short timeout, halt and age
       checked before the fill, no exits from the entry's own bar, the backtest's fill order,
       retries, and a "not rechecked" mark that later runs clear.
+- [x] Second review: the signal bar counts only once the next bar is listed (Kotak lists a
+      bar while it forms); a 429 stops all VWAP calls for 60 s; a stop during the exit
+      recheck saves the state and ends the run.
 - Exit recheck on the 64 stock trades: 14 change, the total by -Rs 584 (LT 30 Dec a stop
   that was a target first, +7,756; POWERGRID 31 Dec, -4,552). The old rows are not rewritten.
 - The record changes meaning on the day this deploys: compare before and after separately.
