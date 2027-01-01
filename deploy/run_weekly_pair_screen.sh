@@ -21,6 +21,19 @@ mkdir -p "$LOG_DIR"
 
 PY="$PROJECT_DIR/.venv/bin/python"
 
+# One screen at a time: the 19:00 run and its retries write the same files.
+exec 9>"$PROJECT_DIR/data_cache/.pair_screen.lock"
+flock 9
+
+# NSE publishes today's file after 18:00 IST. Asking earlier (the 07:00 retry) would
+# cache a broker stand-in for a session that has not traded, and screen it.
+if [ "$((10#$(TZ=Asia/Kolkata date +%H)))" -lt 18 ]; then
+  TO="$(TZ=Asia/Kolkata date -d yesterday +%Y-%m-%d)"
+else
+  TO="$(TZ=Asia/Kolkata date +%Y-%m-%d)"
+fi
+FROM="$(date -d "$TO - $BHAVCOPY_DAYS days" +%Y-%m-%d)"
+
 # M-O3: tee to stdout (→ journald via StandardOutput=journal in the
 # .service file) AND to the daily log file. Previously the block was
 # `>> "$LOG_FILE" 2>&1` which left `journalctl -u screen-pairs` with
@@ -31,11 +44,11 @@ PY="$PROJECT_DIR/.venv/bin/python"
   echo "WEEKLY PAIR SCREEN — $TODAY"
   echo "============================================================"
   echo "Project:       $PROJECT_DIR"
-  echo "Bhavcopy days: $BHAVCOPY_DAYS"
+  echo "Bhavcopy:      $FROM → $TO"
   echo
 
-  echo "[1/3] Refreshing F&O bhavcopy ($BHAVCOPY_DAYS days)..."
-  "$PY" -m market_data.fetch_bhavcopy --days "$BHAVCOPY_DAYS"
+  echo "[1/3] Refreshing F&O bhavcopy ($FROM → $TO)..."
+  "$PY" -m market_data.fetch_bhavcopy --from-date "$FROM" --to-date "$TO"
 
   echo
   echo "[2/3] Screening cointegrated pairs (baseline single-window)..."

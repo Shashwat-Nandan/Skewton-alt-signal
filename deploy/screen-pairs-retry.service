@@ -1,0 +1,38 @@
+[Unit]
+Description=Re-run the pair screen when NSE published after the 19:00 run
+Wants=network-online.target
+# After a reboot both missed timers fire at once: the 19:00 screen goes first. The
+# screen script also takes a lock.
+After=network-online.target screen-pairs.service
+OnFailure=notify-failure@%n.service
+
+[Service]
+Type=oneshot
+# --- EDIT THESE FOR YOUR VPS ---
+User=taleb
+WorkingDirectory=/opt/taleb-karpathy-kite
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Kolkata
+EnvironmentFile=/opt/taleb-karpathy-kite/.env
+# --screen is the script screen-pairs.service runs.
+ExecStart=/opt/taleb-karpathy-kite/.venv/bin/python -m scripts.retry_pair_screen --screen /opt/taleb-karpathy-kite/deploy/run_weekly_pair_screen.sh
+# -------------------------------
+
+# Same limit as screen-pairs.service: a re-run is a full screen.
+TimeoutStartSec=45min
+StandardOutput=journal
+StandardError=journal
+
+# Hardening
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/taleb-karpathy-kite/logs /opt/taleb-karpathy-kite/data_cache /opt/taleb-karpathy-kite
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

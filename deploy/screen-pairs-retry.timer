@@ -1,0 +1,21 @@
+[Unit]
+Description=Retry the pair screen when NSE's F&O file was late (evenings and 07:00 IST)
+Documentation=man:systemd.timer(5)
+
+[Timer]
+# NSE published at 19:05-20:35 IST on late evenings in December 2026. 20:15 is
+# clear of the 19:00 screen's 45-minute limit. The 07:00 run is the last one
+# before the runners read the lists at 09:05-09:12, and alerts if the file is
+# still missing; Saturday covers Friday's file. A run with nothing new to screen
+# exits in seconds.
+OnCalendar=Mon..Fri *-*-* 20:15:00 Asia/Kolkata
+OnCalendar=Mon..Fri *-*-* 21:30:00 Asia/Kolkata
+OnCalendar=Mon..Fri *-*-* 23:00:00 Asia/Kolkata
+OnCalendar=Mon..Sat *-*-* 07:00:00 Asia/Kolkata
+# Safe to catch up after a reboot: from 08:15 to 18:00 on a trading day the script
+# rewrites nothing, and alerts if the list is behind.
+Persistent=true
+Unit=screen-pairs-retry.service
+
+[Install]
+WantedBy=timers.target
