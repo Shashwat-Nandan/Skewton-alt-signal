@@ -932,6 +932,7 @@ export type CamarillaBook = {
   stop: number | null;
   target: number | null;
   stop_fut: number | null;
+  exit_rechecked?: boolean | null;
   target_fut: number | null;
   flat_at: number;
   risk_points: number | null;

@@ -296,8 +296,11 @@ def test_without_a_minimum_a_late_entry_is_taken_as_backtested():
 
 # --- Exits rechecked on completed bars ------------------------------------------------
 
+LV_RE = cb.camarilla(24200.0, 24000.0, 24100.0)
+
+
 def _closed(side, entry=1000, exit_=1520, reason="TIME"):
-    lv = cb.camarilla(24200.0, 24000.0, 24100.0)
+    lv = LV_RE
     b = cb.BreakoutBook("X", "2026-12-31", lv, lot=10, state=cb.CLOSED, side=side,
                         signal_hhmm=entry, entry_hhmm=entry, exit_hhmm=exit_, exit_reason=reason)
     b.entry_index = lv.h4 if side == "LONG" else lv.l4
@@ -335,9 +338,33 @@ def test_a_missed_touch_fills_at_the_level_or_at_a_worse_open(side):
 
 
 def test_only_bars_wholly_inside_the_trade_count():
-    b = _closed("LONG", entry=1102, exit_=1302, reason="TARGET")
-    wild = (b.entry_index, b.target + 50, b.stop - 50)
-    assert not b.recheck_exit([_bar(1100, *wild), _bar(1300, *wild)])
-    assert b.exit_reason == "TARGET" and b.note == ""
-    assert b.recheck_exit([_bar(1105, *wild)]) and b.exit_reason == "STOP"
-    assert not b.recheck_exit([_bar(1105, *wild)])             # a second run changes nothing
+    """The bar running at the entry may have made its extremes before the fill: a
+    spike to the target seconds earlier is not this trade's win."""
+    wild = (LV_RE.h4, LV_RE.h5 + 50, LV_RE.h3 - 50)
+    for entry, own in ((1100, 1100), (1102, 1100)):
+        b = _closed("LONG", entry=entry, exit_=1302, reason="TARGET")
+        assert not b.recheck_exit([_bar(own, *wild), _bar(1300, *wild)])
+        assert b.exit_reason == "TARGET" and b.note == "" and b.exit_rechecked is True
+        assert b.recheck_exit([_bar(1105, *wild)]) and b.exit_reason == "STOP"
+        assert not b.recheck_exit([_bar(1105, *wild)])         # a second run changes nothing
+
+
+def test_the_recheck_fills_exactly_as_the_backtest_does():
+    """Same bar, same answer, in the same order: a bar opening past the target is a
+    win even if it then falls to the stop."""
+    import random
+
+    from research.adx_breakout import _exit_fill
+    rng, seen = random.Random(5), set()
+    for _ in range(4000):
+        side = rng.choice(["LONG", "SHORT"])
+        b = _closed(side)
+        o, x, y = (rng.uniform(LV_RE.l5 - 60, LV_RE.h5 + 60) for _ in range(3))
+        h, l = max(o, x, y), min(o, x, y)
+        want = _exit_fill(1 if side == "LONG" else -1, o, h, l, b.stop, b.target, True)
+        changed = b.recheck_exit([_bar(1100, o, h, l)])
+        assert changed == (want is not None)
+        if want:
+            assert (b.exit_reason, b.exit_index) == (want[0], pytest.approx(want[1]))
+            seen.add((side, want[0], o == want[1]))
+    assert len(seen) == 8                                      # both sides, both exits, gap or not
