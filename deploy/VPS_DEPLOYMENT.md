@@ -43,7 +43,7 @@ Both are driven by `systemd` timers. Cron is **not** used — the units in `depl
 | `screen-pairs.timer`          | Mon–Fri 19:00 IST + jitter    | Fires `screen-pairs.service` (refreshes `data_cache/pair_candidates.csv`)            |
 | `screen-pairs.service`        | Oneshot, ~5–15 min            | Runs `deploy/run_weekly_pair_screen.sh` — bhavcopy fetch + Engle-Granger screen      |
 | `screen-pairs-retry.timer`    | Mon–Fri 20:15, 21:30, 23:00; Mon–Sat 07:00 IST | Fires `screen-pairs-retry.service` |
-| `screen-pairs-retry.service`  | Oneshot, seconds or a full screen | Runs `scripts/retry_pair_screen.py` — re-runs the screen if NSE published after 19:00; alerts at 07:00 if the file is still missing |
+| `screen-pairs-retry.service`  | Oneshot, seconds or a full screen | Runs `scripts/retry_pair_screen.py` — re-runs the screen if NSE published after 19:00; alerts at 07:00 if the file is still missing, or after a late boot if the list is behind |
 | `universe-reconcile.timer`    | Sat 09:30 IST + jitter        | Fires `universe-reconcile.service`                                                   |
 | `universe-reconcile.service`  | Oneshot, ~1 min               | Runs `scripts/reconcile_universe.py` — F&O board vs the `NIFTY_50` snapshot; reports departures and newly-listed names (issue #226). No Kite auth |
 | `taleb-autoresearch.timer`    | Sat 10:00 IST + jitter        | Fires `taleb-autoresearch.service`                                                   |

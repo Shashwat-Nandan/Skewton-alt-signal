@@ -12,8 +12,8 @@ OnCalendar=Mon..Fri *-*-* 20:15:00 Asia/Kolkata
 OnCalendar=Mon..Fri *-*-* 21:30:00 Asia/Kolkata
 OnCalendar=Mon..Fri *-*-* 23:00:00 Asia/Kolkata
 OnCalendar=Mon..Sat *-*-* 07:00:00 Asia/Kolkata
-# Safe to catch up after a reboot: the script does nothing from 08:15 to 18:00
-# on a trading day.
+# Safe to catch up after a reboot: from 08:15 to 18:00 on a trading day the script
+# rewrites nothing, and alerts if the list is behind.
 Persistent=true
 Unit=screen-pairs-retry.service
 

@@ -1,7 +1,9 @@
 [Unit]
 Description=Re-run the pair screen when NSE published after the 19:00 run
 Wants=network-online.target
-After=network-online.target
+# After a reboot both missed timers fire at once: the 19:00 screen goes first. The
+# screen script also takes a lock.
+After=network-online.target screen-pairs.service
 OnFailure=notify-failure@%n.service
 
 [Service]

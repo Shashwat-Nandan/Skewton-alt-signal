@@ -10,13 +10,16 @@ refused it, crash-looped, and the latch set HALT_ALL.
 ``screen-pairs-retry.timer`` runs this in the evening and before the open. It
 does nothing when the latest session's NSE file has already been screened, so
 an evening when NSE is on time costs nothing. If the file is still missing on
-the morning run it exits 1, so the owner is alerted before the open.
+the morning run it exits 1, so the owner is alerted before the open. A run
+caught up between 08:15 and 18:00 on a trading day rewrites nothing, but exits 1
+if the list is behind.
 
     python -m scripts.retry_pair_screen --screen /path/to/screen_script.sh
 """
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import subprocess
 import sys
@@ -38,6 +41,11 @@ PUBLISHED_FROM = time(18, 0)    # the screen scripts leave today out before this
 # The screen unit may take 45 minutes and the runners read the lists from 09:05.
 # A catch-up run after a reboot must not rewrite them under a live book.
 LAST_START = time(8, 15)
+# Re-runs of the screen on one NSE file. A screen that finds nothing it can judge
+# fails and leaves the old list, so the list's age alone would repeat it, and its
+# alert, at every run. The second covers a one-off failure.
+TRIES = Path("pair_screen_retry.json")
+MAX_TRIES = 2
 
 
 def latest_session(now: datetime, holidays: set) -> date:
@@ -56,15 +64,38 @@ def nse_file(day: date) -> Path | None:
     return next((p for p in (base, base.with_suffix(".csv")) if p.exists()), None)
 
 
+def screened(got: Path | None) -> bool:
+    """Whether the live pair list was built after NSE file ``got`` arrived."""
+    listed = fb.CACHE_DIR / SCREENED
+    return (got is not None and listed.exists()
+            and listed.stat().st_mtime >= got.stat().st_mtime)
+
+
+def tries_on(got: Path) -> int:
+    """Re-runs already started on this very file (a newer download counts anew)."""
+    try:
+        seen = json.loads((fb.CACHE_DIR / TRIES).read_text())
+        return int(seen["tries"]) if seen["file"] == _key(got) else 0
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def _key(got: Path) -> str:
+    return f"{got.name}@{got.stat().st_mtime_ns}"
+
+
 def run(now: datetime, screen: str) -> int:
     holidays = fb.load_holidays()
     trading_today = now.weekday() < 5 and now.date() not in holidays
-    if trading_today and LAST_START <= now.time() < PUBLISHED_FROM:
-        log.warning("%s is too close to, or in, market hours to rewrite the pair lists: "
-                    "nothing done", now.strftime("%H:%M"))
-        return 0
-
     day = latest_session(now, holidays)
+    if trading_today and LAST_START <= now.time() < PUBLISHED_FROM:
+        if screened(nse_file(day)):
+            log.info("%s is already screened: nothing to do", day)
+            return 0
+        log.error("The live pair list was built without %s. %s is too close to, or in, "
+                  "market hours to rewrite it: nothing done", day, now.strftime("%H:%M"))
+        return 1
+
     if nse_file(day) is None:
         log.info("NSE file for %s not cached yet: trying again", day)
         fb._download_bhavcopy(datetime.combine(day, time()), requests.Session())
@@ -77,10 +108,15 @@ def run(now: datetime, screen: str) -> int:
         log.warning("NSE file for %s is not out yet: left to the next retry", day)
         return 0
 
-    listed = fb.CACHE_DIR / SCREENED
-    if listed.exists() and listed.stat().st_mtime >= got.stat().st_mtime:
+    if screened(got):
         log.info("%s is already screened: nothing to do", day)
         return 0
+    tries = tries_on(got)
+    if tries >= MAX_TRIES:
+        log.warning("The screen already failed %d times on the NSE file for %s: not run again. "
+                    "The live pair list leaves that session out", tries, day)
+        return 0
+    (fb.CACHE_DIR / TRIES).write_text(json.dumps({"file": _key(got), "tries": tries + 1}))
     log.info("NSE file for %s is in and not screened: running %s", day, screen)
     return subprocess.run([screen]).returncode
 

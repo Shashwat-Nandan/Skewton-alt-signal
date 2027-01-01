@@ -32,6 +32,7 @@ def host(tmp_path, monkeypatch):
         marker = file.with_suffix(".broker-fallback")
         listed = tmp_path / "pair_candidates_persistent.csv"
         published, asked, screens, code = False, [], 0, 0
+        rebuilds = True         # False: the screen ran but left the list as it was
 
         def nse_arrives(self, at=2000):
             self.file.write_text("nse")
@@ -52,7 +53,8 @@ def host(tmp_path, monkeypatch):
 
     def screen(cmd):
         h.screens += 1
-        os.utime(h.listed, (3000, 3000))
+        if h.rebuilds:
+            os.utime(h.listed, (3000, 3000))
         return type("R", (), {"returncode": h.code})()
     monkeypatch.setattr(rps.fb, "_download_bhavcopy", download)
     monkeypatch.setattr(rps.subprocess, "run", screen)
@@ -95,10 +97,36 @@ def test_a_screen_that_died_after_the_download_is_retried(host):
 @pytest.mark.parametrize("hhmm", [(8, 15), (9, 20), (17, 59)])
 def test_never_rewrites_the_lists_near_or_in_market_hours(host, hhmm):
     """Persistent=true fires a missed run at boot. A reboot at 09:20 must not
-    swap the pair list under the live book."""
+    swap the pair list under the live book, but the owner must hear that the list
+    is behind: silence is how 2026-12-29 happened (PR #46 review)."""
     host.published = True
-    assert rps.run(datetime(2026, 12, 29, *hhmm), "screen") == 0
+    at = datetime(2026, 12, 29, *hhmm)
+    assert rps.run(at, "screen") == 1                       # file still a fallback
+    host.nse_arrives()
+    assert rps.run(at, "screen") == 1                       # in, but not screened
+    os.utime(host.listed, (3000, 3000))
+    assert rps.run(at, "screen") == 0                       # up to date: no false alert
     assert host.screens == 0 and host.asked == []
+
+
+def test_a_screen_that_cannot_judge_is_not_repeated_all_night(host):
+    """It fails and leaves the old list on purpose, so the list stays older than
+    the file: every run repeated ten minutes of work and the alert."""
+    host.nse_arrives()
+    host.code, host.rebuilds = 1, False
+    codes = [rps.run(EVENING.replace(hour=h), "screen") for h in (20, 21, 23)]
+    codes.append(rps.run(MORNING, "screen"))
+    assert codes == [1, 1, 0, 0] and host.screens == rps.MAX_TRIES == 2
+    # The next session's file is a new input: screened as usual.
+    host.code, host.rebuilds = 0, True
+    host.nse_arrives(at=2500)
+    assert rps.run(MORNING, "screen") == 0 and host.screens == 3
+
+
+def test_a_damaged_tries_file_does_not_stop_the_retry(host):
+    host.nse_arrives()
+    (rps.fb.CACHE_DIR / rps.TRIES).write_text("{")
+    assert rps.run(EVENING, "screen") == 0 and host.screens == 1
 
 
 @pytest.mark.parametrize("now, want", [
@@ -125,3 +153,49 @@ def test_timer_runs_fit_the_script_and_the_runners():
     assert any(h < 9 for h, _ in times)
     service = (REPO / "deploy/screen-pairs-retry.service").read_text()
     assert "TimeoutStartSec=45min" in service and "OnFailure=notify-failure@%n.service" in service
+    # After a reboot both timers fire at once (PR #46 review).
+    assert re.search(r"^After=.*\bscreen-pairs\.service", service, re.M)
+
+
+@pytest.fixture
+def screen_script(tmp_path):
+    """Run the checked-in screen script with a fake python and clock."""
+    import subprocess
+    (tmp_path / "data_cache").mkdir()
+    (tmp_path / ".venv/bin").mkdir(parents=True)
+    (tmp_path / "bin").mkdir()
+    calls = tmp_path / "calls"
+    py = tmp_path / ".venv/bin/python"
+    py.write_text(f'#!/bin/bash\necho "start $*" >> {calls}\nsleep 0.2\necho end >> {calls}\n')
+    date_ = tmp_path / "bin/date"
+    date_.write_text('#!/bin/bash\nif [ "$1" = +%H ]; then echo "$FAKE_HOUR"; '
+                     'else exec /usr/bin/date "$@"; fi\n')
+    for f in (py, date_):
+        f.chmod(0o755)
+
+    def start(hour):
+        env = {**os.environ, "PROJECT_DIR": str(tmp_path), "FAKE_HOUR": hour,
+               "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"}
+        return subprocess.Popen([str(REPO / "deploy/run_weekly_pair_screen.sh")], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return start, calls
+
+
+@pytest.mark.parametrize("hour, back", [("07", 1), ("09", 1), ("17", 1), ("18", 0), ("19", 0)])
+def test_the_screen_never_asks_for_today_before_18_00(screen_script, hour, back):
+    """Before the open NSE answers 404 and a broker stand-in for a session that has
+    not traded would be cached and screened (PR #46 review)."""
+    from datetime import timedelta, timezone
+    start, calls = screen_script
+    assert start(hour).wait(timeout=30) == 0
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    assert f"--to-date {today - timedelta(days=back)}" in calls.read_text()
+
+
+def test_two_screens_never_run_at_once(screen_script):
+    """Both write pair_candidates_persistent.csv.tmp, then rename it."""
+    start, calls = screen_script
+    runs = [start("19"), start("19")]
+    assert [r.wait(timeout=30) for r in runs] == [0, 0]
+    steps = [line.split()[0] for line in calls.read_text().splitlines()]
+    assert steps == ["start", "end"] * 6
