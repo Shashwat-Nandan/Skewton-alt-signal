@@ -1,3 +1,18 @@
+# Pair screen: retry when NSE's file is late — 2026-12-30
+
+Owner asked, after HALT_ALL on 2026-12-29: NSE's 28 Dec file came out at 19:29, after
+the 19:00 screen, and the live pair list was 5 days old by the morning.
+
+- [x] `scripts/retry_pair_screen.py`: re-runs the screen only if the latest session's
+      NSE file has arrived since the list was built; quiet otherwise.
+- [x] Timer at 20:15, 21:30, 23:00 and 07:00 IST; the 07:00 run alerts if still missing.
+- [x] Nothing from 08:15 to 18:00 on a trading day, so no list changes under a live book.
+- [x] Rehearsed on a copy of the host's data, 1 Jan 2027: with 31 Dec made late, it fetched
+      NSE's file, rebuilt the lists once (same live list), then did nothing. NSE's 1 Jan
+      file was late that evening: nothing done, and an alert on the Saturday 07:00 run.
+- Not changed: the live runner's 4-day age limit, the latch, the 19:00 screen.
+- [ ] Host: install the two units (needs a daemon-reload), `--screen /etc/skewton/run_pair_screen.sh`.
+
 # Camarilla paper: today's VWAP slope at the entry, missed exits — 2026-12-31
 
 Owner asked for both. The slope, final form 2027-01-01, today's bars only, stocks only:
