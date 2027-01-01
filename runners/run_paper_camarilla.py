@@ -114,9 +114,10 @@ NIFTY50_GROUP = "NIFTY50"
 NIFTY50_PATH = HERE / "market_data" / "nifty50_weights.csv"
 # Furthest an entry may be beyond H4/L4 (owner, 2026-12-24: BANKNIFTY only).
 MAX_ENTRY_SLIP = {"BANKNIFTY": 0.002}
-# Least reward/risk from the actual entry price (owner: stocks 2026-12-28, the
-# indexes too from 2026-12-30).
-MIN_ENTRY_R = 1.0
+# Least reward/risk from the actual entry price (owner: the indexes 1R from
+# 2026-12-30; stocks 1R from 2026-12-28 and 1.5R from 2027-01-01). At the trigger
+# itself it is about 1.63, so 1.5R leaves a stock little room beyond H4/L4.
+MIN_ENTRY_R_INDEX, MIN_ENTRY_R_STOCK = 1.0, 1.5
 VWAP_WAIT_S = 90                 # a stock signal not filled this long after it is MISSED
 VWAP_RETRY_S = 10                # per name, between two history calls for it
 VWAP_BATCH = 3                   # history calls (1 s each) between two quote polls
@@ -233,6 +234,10 @@ def regular_bars(candles: pd.DataFrame) -> pd.DataFrame:
     out["start"] = start[keep].to_numpy()
     out["hhmm"] = [add_minutes(int(s), 5) for s in out["start"]]
     return out.sort_values(["date", "start"]).reset_index(drop=True)
+
+
+def min_entry_r(u: str) -> float:
+    return MIN_ENTRY_R_INDEX if u in INDEX_SPOT else MIN_ENTRY_R_STOCK
 
 
 def needs_vwap_slope(u: str) -> bool:
@@ -636,7 +641,7 @@ def main(argv=None) -> int:
 
     for u, b in restored.items():                   # carry their own levels: never dropped
         books[u] = b
-        b.max_entry_slip, b.min_entry_r = MAX_ENTRY_SLIP.get(u), MIN_ENTRY_R
+        b.max_entry_slip, b.min_entry_r = MAX_ENTRY_SLIP.get(u), min_entry_r(u)
         b.need_vwap_slope = needs_vwap_slope(u)
         if u not in contracts and b.state not in TERMINAL:
             problems[u] = (problems.get(u, "not resolved")
@@ -689,7 +694,7 @@ def main(argv=None) -> int:
                         u, prev, n)
         books[u] = BreakoutBook(u, today.isoformat(), lv, c["lot"], fut_symbol=c["fut_symbol"],
                                 max_entry_slip=MAX_ENTRY_SLIP.get(u),
-                                min_entry_r=MIN_ENTRY_R, need_vwap_slope=needs_vwap_slope(u))
+                                min_entry_r=min_entry_r(u), need_vwap_slope=needs_vwap_slope(u))
         seen[u] = PRE_OPEN
         log.info("%s levels from %s: L5 %.1f L4 %.1f L3 %.1f C %.1f H3 %.1f H4 %.1f H5 %.1f; "
                  "future %s lot %d", u, prev, lv.l5, lv.l4, lv.l3, lv.c, lv.h3, lv.h4, lv.h5,

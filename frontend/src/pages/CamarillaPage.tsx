@@ -487,7 +487,8 @@ export function CamarillaPage() {
           <p className="text-sm text-muted-foreground">
             5-minute close beyond H4/L4 → 1 lot front-month future · stop H3/L3 · target
             H5/L5 · flat 15:20 · one trade a day per underlying · BANKNIFTY not entered more
-            than 0.2% beyond the trigger · nothing entered below 1R from the entry price
+            than 0.2% beyond the trigger · from the entry price, no stock
+            below 1.5R and no index below 1R
             · stocks: buys only with today's VWAP rising, and by more in the last 15 minutes
             than in the 15 before; sells only with it falling, and faster; so nothing before 09:50
           </p>

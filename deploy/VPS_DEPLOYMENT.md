@@ -506,7 +506,7 @@ TZ=Asia/Kolkata .venv/bin/python -m runners.run_paper_camarilla --dry-run --forc
 
 **Entry limit:** BANKNIFTY is not entered more than 0.2% beyond H4/L4 (`MAX_ENTRY_SLIP`, owner 2026-12-24); the signal is recorded as SKIPPED. No other name has that limit.
 
-**Minimum reward/risk:** no name is entered below 1R, measured from the price it would fill at (`MIN_ENTRY_R`; owner: stocks 2026-12-28, NIFTY and BANKNIFTY 2026-12-30), nor when that price is already past the stop; also recorded as SKIPPED.
+**Minimum reward/risk:** no stock is entered below 1.5R and no index below 1R, measured from the price it would fill at (`min_entry_r`; owner: stocks 1R 2026-12-28, 1.5R 2027-01-01; NIFTY and BANKNIFTY 2026-12-30), nor when that price is already past the stop; also recorded as SKIPPED.
 
 **VWAP slope (stocks only):** with V = today's VWAP (from 09:15, 5-minute typical price × volume), a stock buy is entered only if V(T) − V(T−15 min) is above zero and above V(T−15) − V(T−30); a sell is the mirror image (`needs_vwap_slope`; owner 2027-01-01). Earlier signals than 09:50 have no V(T−30) and are SKIPPED. NIFTY and BANKNIFTY are entered without this rule. The bars are asked for once per signal, 3 names per poll so open trades stay watched, retried every 10 s and stopped for 60 s by a 429, and used only once the bar after the signal is listed (Kotak lists a bar while it still forms); a signal not filled within 90 s, or halted meanwhile, is MISSED.
 
