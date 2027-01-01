@@ -406,6 +406,10 @@ class _Session:
         self.dead = set()             # keys the broker answers for without a price
         self.history_s = 0.0          # how long one history call takes
         self.history_fails = lambda name, t: False
+        self.volume = lambda u, hhmm: 100
+        self.wick = {}                # {(u, bar close): (high, low)} no quote ever shows
+        self.lag_s = 0                # how late a finished bar reaches the history
+        self.vwap_calls = []
 
     def sleep(self, seconds):
         self.t += rp.timedelta(seconds=seconds)
@@ -433,6 +437,8 @@ class _Session:
 
     def historical_data(self, token, frm, to, interval):
         self.sleep(self.history_s)
+        if frm == to and rp.hhmm_of(self.t) < 1545:
+            self.vwap_calls.append((token, rp.hhmm_of(self.t)))
         if self.history_fails(self.names[token], self.t):
             from core.broker.errors import BrokerNetworkError
             raise BrokerNetworkError("history timed out")
@@ -442,14 +448,16 @@ class _Session:
                                1100: (24100, 24100, 24000, 24100)} if d == PREV else {}
                            ).itertuples():
                 if d == TODAY:
-                    if b.hhmm > rp.hhmm_of(self.t):
+                    if b.hhmm > rp.hhmm_of(self.t - rp.timedelta(seconds=self.lag_s)):
                         continue
                     px = self.path(self.names[token], b.hhmm)
                     o = h = l = c = px
+                    h, l = self.wick.get((self.names[token], b.hhmm), (h, l))
                 else:
                     o, h, l, c = b.open, b.high, b.low, b.close
                 rows.append({"date": f"{d}T{b.start // 100:02d}:{b.start % 100:02d}:00+05:30",
-                             "open": o, "high": h, "low": l, "close": c})
+                             "open": o, "high": h, "low": l, "close": c,
+                             "volume": self.volume(self.names[token], b.hhmm)})
         return rows
 
 
@@ -702,3 +710,153 @@ def test_a_label_failure_changes_nothing_about_the_day(monkeypatch, tmp_path, er
     rc, books, n = _play(monkeypatch, tmp_path, _Session(_breakout))
     assert rc == 0 and n == 3 and books["NIFTY"]["state"] == "CLOSED"
     assert json.loads(rp.STATE_PATH.read_text())["status"] == "done"
+
+
+# --- VWAP slope at the entry (owner, 2026-12-31) --------------------------------------
+
+def _candles(rows, day=TODAY):
+    """(bar start, price, volume) -> what Kotak sends."""
+    return [{"date": f"{day}T{s // 100:02d}:{s % 100:02d}:00+05:30", "open": p, "high": p,
+             "low": p, "close": p, "volume": v} for s, p, v in rows]
+
+
+def test_the_vwap_is_todays_only_volume_weighted_and_15_minutes_apart():
+    bars = [(915, 100.0, 10), (920, 200.0, 30), (925, 100.0, 0), (930, 300.0, 40), (935, 999.0, 9)]
+    got = rp.vwap_pair(_candles([(1525, 5000.0, 99)], PREV) + _candles(bars), TODAY, 935)
+    # Up to the 09:35 close: (1000 + 6000 + 12000) / 80, against 100 at 09:20.
+    assert got == (pytest.approx(237.5), 100.0)
+
+
+def test_a_missing_bar_is_no_vwap_and_a_negative_volume_counts_as_zero():
+    """Kotak sent -1,351,162 for one closing bar on 2026-12-30, which turned a
+    3,440 VWAP into 3,786."""
+    full = [(915, 100.0, 10), (920, 100.0, 10), (925, 100.0, 10), (930, 110.0, 10)]
+    assert rp.vwap_pair(_candles(full[:1] + full[2:]), TODAY, 935) is None      # a hole
+    assert rp.vwap_pair(_candles(full[:-1]), TODAY, 935) is None                # signal bar not in
+    bad = [(915, 100.0, 10), (920, 500.0, -9), *full[2:]]
+    assert rp.vwap_pair(_candles(bad), TODAY, 935)[0] == pytest.approx(3100 / 30)
+
+
+def _breaks_at(at, side=1):
+    px = LV.h4 + 5 if side > 0 else LV.l4 - 5
+    return lambda u, hhmm: LV.c if u != "TCS" or hhmm < at else px
+
+
+def test_a_breakout_with_its_vwap_moving_the_same_way_is_entered(monkeypatch, tmp_path):
+    for k, side in enumerate((1, -1)):
+        (tmp_path / str(k)).mkdir()
+        s = _Session(_breaks_at(1000, side))
+        rc, books, _ = _play(monkeypatch, tmp_path / str(k), s)
+        b = books["TCS"]
+        assert rc == 0 and b["state"] == "CLOSED" and b["entry_hhmm"] == 1000, b["note"]
+        assert side * (b["vwap_signal"] - b["vwap_before"]) > 0
+        assert s.vwap_calls == [(2, 1000)]       # one call, for the one signal
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_a_breakout_against_its_vwap_slope_is_not_entered(monkeypatch, tmp_path, side):
+    """Price opens beyond the later breakout level, on volume, comes back, then
+    breaks out on almost none: VWAP is still moving the other way."""
+    far = LV.c + side * 700
+    px = LV.h4 + 5 if side > 0 else LV.l4 - 5
+
+    def path(u, hhmm):
+        return LV.c if u != "TCS" else far if hhmm <= 915 else LV.c if hhmm < 1000 else px
+
+    s = _Session(path)
+    s.wick = {("TCS", 920): (max(far, LV.c), min(far, LV.c))}    # traded far away in the first bar
+    s.volume = lambda u, hhmm: 1 if hhmm == 1000 else 100
+    _, books, _ = _play(monkeypatch, tmp_path, s)
+    b = books["TCS"]
+    assert b["state"] == "SKIPPED" and "VWAP went from" in b["note"]
+    assert ("buy needs it rising" if side > 0 else "sell needs it falling") in b["note"]
+
+
+def test_a_signal_before_09_35_has_no_slope_and_costs_no_call(monkeypatch, tmp_path):
+    s = _Session(_breaks_at(925))
+    _, books, _ = _play(monkeypatch, tmp_path, s)
+    assert books["TCS"]["state"] == "SKIPPED" and "before 09:35" in books["TCS"]["note"]
+    assert s.vwap_calls == []
+
+
+def test_the_first_signal_with_a_slope_is_09_35(monkeypatch, tmp_path):
+    _, books, _ = _play(monkeypatch, tmp_path, _Session(_breaks_at(935)))
+    assert books["TCS"]["entry_hhmm"] == 935
+
+
+def test_the_indexes_enter_without_the_vwap_rule(monkeypatch, tmp_path):
+    """Owner, 2027-01-01: stocks only. The same 09:25 breakout is taken on NIFTY
+    and refused on a stock, and the index costs no history call."""
+    s = _Session(lambda u, hhmm: LV.c if u == "BANKNIFTY" or hhmm < 925 else LV.h4 + 5)
+    _, books, _ = _play(monkeypatch, tmp_path, s)
+    assert books["NIFTY"]["state"] == "CLOSED" and books["NIFTY"]["entry_hhmm"] == 925
+    assert books["TCS"]["state"] == "SKIPPED" and "before 09:35" in books["TCS"]["note"]
+    assert s.vwap_calls == []
+
+
+def test_a_late_bar_delays_the_entry_and_a_missing_one_never_enters(monkeypatch, tmp_path):
+    for k, (lag, state) in enumerate(((25, "CLOSED"), (600, "MISSED"))):
+        (tmp_path / str(k)).mkdir()
+        s = _Session(_breaks_at(1000))
+        s.lag_s = lag
+        _, books, _ = _play(monkeypatch, tmp_path / str(k), s)
+        assert books["TCS"]["state"] == state, books["TCS"]["note"]
+        assert len(s.vwap_calls) <= rp.VWAP_WAIT_S // rp.VWAP_RETRY_S + 1
+        if state == "MISSED":
+            assert books["TCS"]["entry_fut"] is None and "VWAP was not available" in books["TCS"]["note"]
+
+
+def test_a_halt_while_the_vwap_is_awaited_blocks_the_entry(monkeypatch, tmp_path):
+    s = _Session(_breaks_at(1000))
+    s.lag_s = 40
+
+    def path(u, hhmm):
+        if (hhmm, s.t.second >= 15) == (1000, True):
+            rp.HALT_NEW_SCOPED.touch()
+        return _breaks_at(1000)(u, hhmm)
+
+    s.path = path
+    _, books, _ = _play(monkeypatch, tmp_path, s)
+    assert books["TCS"]["state"] == "MISSED" and "halted" in books["TCS"]["note"]
+
+
+# --- Exits the polls missed ---------------------------------------------------------------
+
+def test_a_stop_touched_between_polls_is_rebooked_after_the_close(monkeypatch, tmp_path):
+    """POWERGRID, 2026-12-31: 268.05 traded against a 268.15 stop, no poll saw it,
+    and the paper trade was booked as a small win at 15:20."""
+    s = _Session(_breaks_at(1000))
+    s.wick = {("TCS", 1140): (LV.h4 + 5, LV.h3 - 1)}
+    rc, books, n = _play(monkeypatch, tmp_path, s)
+    b = books["TCS"]
+    assert rc == 0 and (b["exit_reason"], b["exit_hhmm"]) == ("STOP", 1135)
+    assert b["exit_index"] == pytest.approx(LV.h3)           # at the level, not the bar's low
+    assert b["exit_fut"] == pytest.approx(LV.h3 + 10) and "was TIME 1520" in b["note"]
+    assert n == 4                                            # three finished, one corrected
+    state = {x["underlying"]: x for x in json.loads(rp.STATE_PATH.read_text())["books"]}
+    assert state["TCS"]["exit_reason"] == "STOP"
+
+
+def test_an_untouched_trade_keeps_its_exit_and_one_ledger_line(monkeypatch, tmp_path):
+    s = _Session(_breaks_at(1000))
+    s.wick = {("TCS", 955): (LV.h4, LV.l3 - 50),             # before the entry
+              ("TCS", 1530): (LV.h5 + 50, LV.h3 - 50)}       # after the exit
+    _, books, n = _play(monkeypatch, tmp_path, s)
+    assert books["TCS"]["exit_reason"] == "TIME" and books["TCS"]["note"] == "" and n == 3
+
+
+def test_exits_are_rechecked_only_after_the_live_runners_hours(monkeypatch, tmp_path):
+    seen = []
+    real = rp.recheck_exits
+    monkeypatch.setattr(rp, "recheck_exits", lambda *a: (seen.append(rp.hhmm_of(s.t)), real(*a))[1])
+    s = _Session(_breaks_at(1000))
+    _play(monkeypatch, tmp_path, s)
+    assert seen == [1545]
+
+
+def test_no_bars_after_the_close_says_the_exit_was_not_checked(monkeypatch, tmp_path):
+    s = _Session(_breaks_at(1000))
+    s.history_fails = lambda name, t: rp.hhmm_of(t) >= 1545
+    rc, books, _ = _play(monkeypatch, tmp_path, s)
+    assert rc == 0 and books["TCS"]["exit_reason"] == "TIME"
+    assert "not rechecked" in books["TCS"]["note"]

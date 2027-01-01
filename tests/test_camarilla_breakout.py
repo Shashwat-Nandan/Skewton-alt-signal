@@ -292,3 +292,52 @@ def test_without_a_minimum_a_late_entry_is_taken_as_backtested():
     b.on_bar_close(1000, LV.h5 - 1)
     b.on_price(1000, LV.h5 - 1, LV.h5 + 99)
     assert b.state == cb.OPEN
+
+
+# --- Exits rechecked on completed bars ------------------------------------------------
+
+def _closed(side, entry=1000, exit_=1520, reason="TIME"):
+    lv = cb.camarilla(24200.0, 24000.0, 24100.0)
+    b = cb.BreakoutBook("X", "2026-12-31", lv, lot=10, state=cb.CLOSED, side=side,
+                        signal_hhmm=entry, entry_hhmm=entry, exit_hhmm=exit_, exit_reason=reason)
+    b.entry_index = lv.h4 if side == "LONG" else lv.l4
+    b.entry_fut = b.entry_index + 10
+    b.exit_index, b.exit_fut = b.entry_index, b.entry_fut
+    return b
+
+
+def _bar(start, o, h, l):
+    from types import SimpleNamespace
+    return SimpleNamespace(start=start, hhmm=start + 5, open=o, high=h, low=l)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_a_missed_touch_fills_at_the_level_or_at_a_worse_open(side):
+    """A stop order fills at its level, or lower when the bar opens through it; a
+    target fills at its level, never at the bar's best price."""
+    s = 1 if side == "LONG" else -1
+
+    def bar(b, start, o, worst, best):
+        return _bar(start, o, max(worst, best), min(worst, best))
+
+    b = _closed(side)
+    assert b.recheck_exit([bar(b, 1100, b.entry_index, b.stop - s * 9, b.entry_index)])
+    assert (b.exit_reason, b.exit_hhmm, b.exit_index) == ("STOP", 1100, pytest.approx(b.stop))
+    b = _closed(side)
+    assert b.recheck_exit([bar(b, 1100, b.stop - s * 4, b.stop - s * 9, b.stop)])
+    assert b.exit_index == pytest.approx(b.stop - s * 4)
+    b = _closed(side)
+    assert b.recheck_exit([bar(b, 1100, b.entry_index, b.entry_index, b.target + s * 9)])
+    assert (b.exit_reason, b.exit_index) == ("TARGET", pytest.approx(b.target))
+    b = _closed(side)                                          # both in one bar: the stop
+    assert b.recheck_exit([bar(b, 1100, b.entry_index, b.stop - s, b.target + s)])
+    assert b.exit_reason == "STOP"
+
+
+def test_only_bars_wholly_inside_the_trade_count():
+    b = _closed("LONG", entry=1102, exit_=1302, reason="TARGET")
+    wild = (b.entry_index, b.target + 50, b.stop - 50)
+    assert not b.recheck_exit([_bar(1100, *wild), _bar(1300, *wild)])
+    assert b.exit_reason == "TARGET" and b.note == ""
+    assert b.recheck_exit([_bar(1105, *wild)]) and b.exit_reason == "STOP"
+    assert not b.recheck_exit([_bar(1105, *wild)])             # a second run changes nothing

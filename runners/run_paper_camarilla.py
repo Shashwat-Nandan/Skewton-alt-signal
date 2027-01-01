@@ -28,7 +28,14 @@ Session:
      trade's stop/target/15:20 exit is checked on those bars. Bars the
      history does not have either: a waiting book is MISSED (its first close
      is unknown), an open book's gap is noted.
-  7. Started after 15:30, or still holding at 15:30: the day is settled from
+  7. A stock's signal enters only if today's VWAP moved its way over the last 15
+     minutes (owner: 2026-12-31, stocks only 2027-01-01). The volume comes from
+     5-minute history, asked for once the signal is seen; the entry fills on the
+     next poll after the answer. No answer in VWAP_WAIT_S = MISSED, never
+     entered unchecked.
+  8. From 15:45 every exit is rechecked on the day's 5-minute highs and lows: a
+     stop or target touched between two polls is rebooked at its level.
+  9. Started after 15:30, or still holding at 15:30: the day is settled from
      history before exiting.
 
 Writes data_cache/camarilla_paper_state.json (today's live view, every poll)
@@ -82,6 +89,7 @@ from strategies.camarilla_breakout import (
     OPEN,
     PENDING,
     SKIPPED,
+    SLOPE_MINUTES,
     WAITING,
     BreakoutBook,
     camarilla,
@@ -107,6 +115,8 @@ MAX_ENTRY_SLIP = {"BANKNIFTY": 0.002}
 # Least reward/risk from the actual entry price (owner: stocks 2026-12-28, the
 # indexes too from 2026-12-30).
 MIN_ENTRY_R = 1.0
+VWAP_WAIT_S = 90                 # a signal without its VWAP this long is MISSED
+VWAP_RETRY_S = 10                # per name, between two history calls for it
 LEVEL_RETRY_MAX_S = 20           # wait after failures in a row: 2, 4, 8, 16, 20 s
 LEVEL_ATTEMPTS = 6               # per name on a network error, when other names do load
 PARTIAL_ATTEMPTS = 4             # per name on an answer without the whole previous session
@@ -216,6 +226,36 @@ def regular_bars(candles: pd.DataFrame) -> pd.DataFrame:
     out["start"] = start[keep].to_numpy()
     out["hhmm"] = [add_minutes(int(s), 5) for s in out["start"]]
     return out.sort_values(["date", "start"]).reset_index(drop=True)
+
+
+def needs_vwap_slope(u: str) -> bool:
+    """Stocks enter only with today's VWAP slope, the indexes without it (owner,
+    2027-01-01)."""
+    return u not in INDEX_SPOT
+
+
+def vwap_pair(candles: List[dict], today: date, signal: int) -> Optional[Tuple[float, float]]:
+    """Today's VWAP at the ``signal`` close and SLOPE_MINUTES earlier, or None
+    while any bar up to the signal is missing. Typical price times volume, from
+    the 09:15 bar. Kotak sometimes sends a negative volume (seen on closing bars,
+    2026-12-14, 21 and 30): counted as zero."""
+    bars = {}
+    for c in candles:
+        t = pd.Timestamp(c["date"])
+        if t.date() == today:
+            bars[add_minutes(t.hour * 100 + t.minute, 5)] = c
+    value = volume = 0.0
+    at = {}
+    for close in bar_closes(PRE_OPEN, signal):
+        c = bars.get(close)
+        if c is None:
+            return None
+        v = max(float(c.get("volume") or 0.0), 0.0)
+        value += (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3 * v
+        volume += v
+        at[close] = value / volume if volume else None
+    now, before = at.get(signal), at.get(add_minutes(signal, -SLOPE_MINUTES))
+    return None if now is None or before is None else (now, before)
 
 
 class IncompleteSession(RuntimeError):
@@ -447,6 +487,29 @@ def settle_day(books: Dict[str, BreakoutBook], seen: Dict[str, int], fetch,
             b.on_time(FLAT_AT, b.last_index or 0.0, b.last_fut or 0.0)
 
 
+def recheck_exits(books: Dict[str, BreakoutBook], fetch, log: logging.Logger) -> int:
+    """Rebook exits the polls missed (BreakoutBook.recheck_exit); returns how
+    many. ``fetch(u)`` returns today's bars or None. A trade whose bars are not
+    all there keeps its exit, and its note says it was not checked."""
+    changed = 0
+    for u, b in books.items():
+        if b.state != CLOSED:
+            continue
+        bars = fetch(u)
+        need = [t for t in bar_closes(PRE_OPEN, b.exit_hhmm) if t > b.entry_hhmm]
+        if bars is None or not set(need) <= set(bars["hhmm"]):
+            log.error("%s: exit not rechecked, today's 5-minute bars are incomplete", u)
+            unchecked = "exit not rechecked on the day's 5-minute bars"
+            if unchecked not in b.note:
+                b.note = f"{b.note}; {unchecked}" if b.note else unchecked
+                append_ledger(b, log, corrected=True)
+        elif b.recheck_exit(bars.itertuples()):
+            log.warning("%s: %s", u, b.note)
+            append_ledger(b, log, corrected=True)
+            changed += 1
+    return changed
+
+
 def ledger_ids() -> set:
     if not LEDGER_PATH.exists():
         return set()
@@ -460,9 +523,10 @@ def ledger_ids() -> set:
     return out
 
 
-def append_ledger(book: BreakoutBook, log: logging.Logger) -> None:
-    """One line per finished book. Readers keep the last line per id."""
-    append_row(book.to_dict(), log)
+def append_ledger(book: BreakoutBook, log: logging.Logger, *, corrected: bool = False) -> None:
+    """One line per finished book, and one more if its exit is ``corrected``.
+    Readers keep the last line per id."""
+    append_row(book.to_dict(), log, again=corrected)
 
 
 def append_sat_out(u: str, today: date, why: str, log: logging.Logger) -> None:
@@ -472,8 +536,8 @@ def append_sat_out(u: str, today: date, why: str, log: logging.Logger) -> None:
                 "state": "NO_LEVELS", "lot": 0, "levels": {}, "note": why, "net_inr": None}, log)
 
 
-def append_row(row: dict, log: logging.Logger) -> None:
-    if (row["id"], row["state"]) in ledger_ids():
+def append_row(row: dict, log: logging.Logger, *, again: bool = False) -> None:
+    if not again and (row["id"], row["state"]) in ledger_ids():
         return
     with open(LEDGER_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, default=str) + "\n")
@@ -538,6 +602,7 @@ def main(argv=None) -> int:
     for u, b in restored.items():                   # carry their own levels: never dropped
         books[u] = b
         b.max_entry_slip, b.min_entry_r = MAX_ENTRY_SLIP.get(u), MIN_ENTRY_R
+        b.need_vwap_slope = needs_vwap_slope(u)
         if u not in contracts and b.state not in TERMINAL:
             problems[u] = (problems.get(u, "not resolved")
                            + "; today's restored book is kept but cannot be priced")
@@ -589,7 +654,7 @@ def main(argv=None) -> int:
                         u, prev, n)
         books[u] = BreakoutBook(u, today.isoformat(), lv, c["lot"], fut_symbol=c["fut_symbol"],
                                 max_entry_slip=MAX_ENTRY_SLIP.get(u),
-                                min_entry_r=MIN_ENTRY_R)
+                                min_entry_r=MIN_ENTRY_R, need_vwap_slope=needs_vwap_slope(u))
         seen[u] = PRE_OPEN
         log.info("%s levels from %s: L5 %.1f L4 %.1f L3 %.1f C %.1f H3 %.1f H4 %.1f H5 %.1f; "
                  "future %s lot %d", u, prev, lv.l5, lv.l4, lv.l3, lv.c, lv.h3, lv.h4, lv.h5,
@@ -622,19 +687,31 @@ def main(argv=None) -> int:
         write_state(today, books, contracts, problems, seen, status, args.poll_seconds,
                     halt_flags())
         if status == "done":
-            label_signals()
+            after_hours()
         return 0 if status in ("done", "stopped") else 1
 
-    def label_signals() -> None:
-        """For the review only, and only once everything above is on disk: a
-        failure here must not change the day's record or the exit code. The books
-        are usually done by 15:20, while the live runners still need the quota."""
+    def after_hours() -> None:
+        """Exits rechecked, then the MA labels, only once everything above is on
+        disk: a failure here must not lose the day's record or change the exit
+        code. The books are usually done by 15:20, while the live runners still
+        need the quota."""
         try:
             from runners.label_camarilla_ma import FREE_FROM, label_ledger
             free = datetime.now().replace(hour=FREE_FROM[0], minute=FREE_FROM[1], second=0,
                                           microsecond=0)
             if datetime.now() < free:
                 sleep_until(free, log)
+        except (Exception, KeyboardInterrupt) as e:
+            log.error("exits not rechecked, MA labels not written: %s: %s", type(e).__name__, e)
+            return
+        try:
+            n = recheck_exits(books, fetch, log)
+            log.info("Exits rechecked on 5-minute bars: %d rebooked", n)
+            write_state(today, books, contracts, problems, seen, "done", args.poll_seconds,
+                        halt_flags())
+        except (Exception, KeyboardInterrupt) as e:
+            log.critical("exits not rechecked: %s: %s", type(e).__name__, e)
+        try:
             label_ledger(client, spot_tokens, holidays, log, LEDGER_PATH, time.sleep)
         except (Exception, KeyboardInterrupt) as e:
             log.error("MA labels not written: %s: %s", type(e).__name__, e)
@@ -667,6 +744,36 @@ def main(argv=None) -> int:
 
     closes: Dict[str, Tuple[int, float]] = {}       # the spot quoted live at a boundary
     absent: Dict[str, datetime] = {}                # first poll without a price
+    vwap_asked: Dict[str, Tuple[datetime, datetime]] = {}   # first and last call for a VWAP
+
+    def ask_vwap(u: str, can_enter: bool) -> bool:
+        """Fetch the VWAP a signal waits for; True when it is in. A signal that
+        cannot get it in time, or is halted meanwhile, is MISSED."""
+        b, t = books[u], datetime.now()
+        first, last = vwap_asked.get(u, (t, None))
+        why = None
+        if not can_enter:
+            why = "entries halted when the signal came"
+        elif (t - first).total_seconds() > VWAP_WAIT_S:
+            why = f"today's VWAP was not available within {VWAP_WAIT_S} s of the signal"
+        if why:
+            b.state, b.note = MISSED, why
+            log.error("%s: %s", u, why)
+            return False
+        if last is not None and (t - last).total_seconds() < VWAP_RETRY_S:
+            return False
+        vwap_asked[u] = (first, t)
+        try:
+            got = vwap_pair(client.historical_data(contracts[u]["spot_token"], today, today,
+                                                   "5minute") or [], today, b.signal_hhmm)
+        except Exception as e:
+            log.warning("%s: no VWAP yet: %s: %s", u, type(e).__name__, e)
+            return False
+        if got is None:
+            log.info("%s: no VWAP yet: today's bars are not complete to %04d", u, b.signal_hhmm)
+            return False
+        b.vwap_signal, b.vwap_before = got
+        return True
 
     def note_change(b: BreakoutBook, before: str) -> None:
         if b.state != before:
@@ -740,6 +847,10 @@ def main(argv=None) -> int:
                                           fetch_bars=lambda u=u: fetch(u), log=log,
                                           close_px=close_of(u))
                         note_change(b, before)
+                    for u in [u for u in prices if books[u].wants_vwap]:
+                        before = books[u].state
+                        backfilled |= ask_vwap(u, not halt["new_entries"])
+                        note_change(books[u], before)
                     watch_absent(asked, prices, now)
             if heartbeat.record_tick(n_ran=1 if asked and not halt["all"] else 0,
                                      n_errored=int(errored)):
@@ -754,7 +865,10 @@ def main(argv=None) -> int:
                 continue                            # armed entries and the rest: fresh quotes now
             nxt_boundary = datetime.now().replace(second=2, microsecond=0)
             nxt_boundary += timedelta(minutes=5 - nxt_boundary.minute % 5)
-            wait = min(args.poll_seconds, (nxt_boundary - datetime.now()).total_seconds())
+            pace = args.poll_seconds
+            if any(b.wants_vwap for b in books.values()):
+                pace = min(pace, VWAP_RETRY_S)
+            wait = min(pace, (nxt_boundary - datetime.now()).total_seconds())
             time.sleep(max(1.0, wait))
     except KeyboardInterrupt:
         log.info("Stopped: persisting the books as they are.")

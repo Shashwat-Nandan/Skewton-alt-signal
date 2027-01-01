@@ -1,3 +1,21 @@
+# Camarilla paper: today's VWAP slope at the entry, missed exits — 2026-12-31
+
+Owner asked for both. The slope: rising for a buy, falling for a sell, today's bars only.
+
+- [x] A stock entry needs VWAP(signal) beyond VWAP(15 min earlier) in the trade's
+      direction. No slope before 09:35: SKIPPED. Not for the indexes (owner, 2027-01-01).
+- [x] No VWAP within 90 s of the signal: MISSED, never entered unchecked.
+- [x] After 15:45 every exit is rechecked on 5-minute highs and lows, and rebooked at the
+      level when a poll missed the touch (POWERGRID, 31 Dec).
+- Backtest (stocks, 1R or more, Jul 2024 - Dec 2025): -8.2 bp a trade after costs with the
+  rule, -8.8 without: still a loss, FAILED the pass mark set beforehand. The gain is the
+  09:35 start (-8.1), not the slope, which stopped 1% of the later signals.
+- Stock paper trades 28-31 Dec, 64: 43 kept (-Rs 18,202), 20 too early (-Rs 51,139), 1
+  against the slope (+Rs 216). Four days only.
+- Exit recheck on the 64 stock trades: 14 change, the total by -Rs 584 (LT 30 Dec a stop
+  that was a target first, +7,756; POWERGRID 31 Dec, -4,552). The old rows are not rewritten.
+- The record changes meaning on the day this deploys: compare before and after separately.
+
 # Camarilla paper: 1R minimum for the indexes, one price basis in the table — 2026-12-30
 
 Owner: NIFTY looked entered beyond H5. It was not: the table put the futures entry
