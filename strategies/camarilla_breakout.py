@@ -49,6 +49,10 @@ SKIPPED = "SKIPPED"        # the book chose not to trade: entry too far, or bad 
 # A move this large from the previous close is taken as a corporate action
 # (split, bonus, demerger): the previous session's levels no longer apply.
 MAX_OPEN_GAP = 0.08
+# VWAP slope: how far today's VWAP moved in the 15 minutes to the signal, against
+# the 15 before. The first bar closes at 09:20, so 09:50 is the first signal with both.
+SLOPE_MINUTES = 15
+FIRST_SLOPE = 950
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,9 @@ class BreakoutBook:
     exit_fut: Optional[float] = None
     exit_reason: Optional[str] = None
     note: str = ""
+    # Exit checked on the day's 5-minute bars after the close? None: a record from
+    # before this check existed (or no exit).
+    exit_rechecked: Optional[bool] = None
     # Furthest an entry may be beyond H4/L4, as a fraction of the level. None = no
     # limit, as backtested.
     max_entry_slip: Optional[float] = None
@@ -107,6 +114,12 @@ class BreakoutBook:
     # at. None = no minimum, as backtested. Measured at the levels it would be
     # no rule at all: (H5-H4)/(H4-H3) is at least 1.63 for every session.
     min_entry_r: Optional[float] = None
+    # Enter only if today's VWAP moved the trade's way over SLOPE_MINUTES, and by
+    # more than over the SLOPE_MINUTES before (owner, 2027-01-01). False = no such rule, as backtested.
+    need_vwap_slope: bool = False
+    vwap_signal: Optional[float] = None     # at the signal bar's close
+    vwap_before: Optional[float] = None     # SLOPE_MINUTES earlier
+    vwap_earlier: Optional[float] = None    # twice SLOPE_MINUTES earlier
     last_index: Optional[float] = None
     last_fut: Optional[float] = None
     last_hhmm: Optional[int] = None
@@ -151,6 +164,12 @@ class BreakoutBook:
         risk = self.sign * (index_px - self.stop)
         reward = self.sign * (self.target - index_px)
         return reward / risk if risk > 0 else None
+
+    @property
+    def wants_vwap(self) -> bool:
+        """A signal that passed every other check so far and waits for its VWAP."""
+        return (self.state == PENDING and self.need_vwap_slope and self.vwap_signal is None
+                and self.signal_hhmm >= FIRST_SLOPE)
 
     # -- events ------------------------------------------------------------------
     def on_bar_close(self, hhmm: int, index_close: float, *, can_enter: bool = True) -> None:
@@ -206,6 +225,23 @@ class BreakoutBook:
                 self.note = (f"not entered: {r:.2f}R from {index_px:.1f} (stop {self.stop:.1f}, "
                              f"target {self.target:.1f}), minimum {self.min_entry_r:g}R")
                 return
+        if self.state == PENDING and self.need_vwap_slope:
+            if self.signal_hhmm < FIRST_SLOPE:
+                self.state = SKIPPED
+                self.note = (f"not entered: no two {SLOPE_MINUTES}-minute VWAP moves before "
+                             f"{FIRST_SLOPE // 100:02d}:{FIRST_SLOPE % 100:02d}")
+                return
+            if self.vwap_signal is None:
+                return                       # not known yet: no fill on this price
+            last = self.vwap_signal - self.vwap_before
+            prior = self.vwap_before - self.vwap_earlier
+            if self.sign * last <= 0 or self.sign * (last - prior) <= 0:
+                self.state = SKIPPED
+                way = "rising" if self.sign > 0 else "falling"
+                self.note = (f"not entered: VWAP moved {last:+.2f} in the last {SLOPE_MINUTES} "
+                             f"minutes and {prior:+.2f} in the {SLOPE_MINUTES} before, a "
+                             f"{'buy' if self.sign > 0 else 'sell'} needs it {way}, and faster")
+                return
         if self.state == PENDING:
             self.state = OPEN
             self.entry_hhmm, self.entry_index, self.entry_fut = hhmm, float(index_px), float(fut_px)
@@ -226,10 +262,47 @@ class BreakoutBook:
         elif self.state == WAITING:
             self.state = NO_SIGNAL
 
+    def recheck_exit(self, bars) -> bool:
+        """After the close: did a completed bar reach the stop or target before
+        the exit on record? Polls are ~15 s apart and miss a brief touch, which a
+        resting order would not. If so the exit is rebooked there, filled in the
+        backtest's order (``research.adx_breakout._exit_fill``): an open past the
+        stop, an open past the target, the stop, the target. Returns whether it
+        was. ``bars``: today's (start, hhmm, open, high, low) in order.
+
+        Two bars are left as the polls saw them: the one running at the entry,
+        whose extremes may be older than the trade, and the one of the exit."""
+        if self.state != CLOSED:
+            return False
+        s, old = self.sign, (self.exit_reason, self.exit_hhmm, self.net_inr())
+        changed = False
+        for r in bars:
+            if r.start <= self.entry_hhmm or r.hhmm > self.exit_hhmm:
+                continue
+            adverse, favourable = (r.low, r.high) if s > 0 else (r.high, r.low)
+            if s * (r.open - self.stop) <= 0:
+                reason, px = "STOP", r.open
+            elif s * (r.open - self.target) >= 0:
+                reason, px = "TARGET", r.open
+            elif s * (adverse - self.stop) <= 0:
+                reason, px = "STOP", self.stop
+            elif s * (favourable - self.target) >= 0:
+                reason, px = "TARGET", self.target
+            else:
+                continue
+            self._close(int(r.start), float(px), float(px) + self.entry_fut - self.entry_index, reason)
+            self.note = (f"{reason.lower()} reached in the {r.start:04d} bar, between two polls; "
+                         f"was {old[0]} {old[1]:04d}, net Rs {old[2]:+,.0f}")
+            changed = True
+            break
+        self.exit_rechecked = True
+        return changed
+
     def _close(self, hhmm: int, index_px: float, fut_px: float, reason: str) -> None:
         self.state = CLOSED
         self.exit_hhmm, self.exit_index, self.exit_fut = hhmm, float(index_px), float(fut_px)
         self.exit_reason = reason
+        self.exit_rechecked = False
 
     # -- money -------------------------------------------------------------------
     def costs_inr(self) -> float:

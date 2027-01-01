@@ -662,12 +662,13 @@ class KotakNeoClient:
 
     def historical_data(
         self, instrument_token, from_date, to_date, interval,
-        continuous=False, oi=False,
+        continuous=False, oi=False, timeout=60,
     ):
         """Kite-shaped candles from Neo `market-data/1.0/historical/details`.
 
         Consumer-key only (no Trade token). `interval` is Kite's
-        (`5minute`); mapped to Neo's (`5min`).
+        (`5minute`); mapped to Neo's (`5min`). A caller that must not be held
+        up (a polling loop) passes its own shorter `timeout`, in seconds.
         """
         del continuous, oi
         row, exch = self._row_for_token(int(instrument_token))
@@ -691,7 +692,7 @@ class KotakNeoClient:
         url = f"{self.login_base}/{_PATHS['historical_data']}"
         try:
             resp = self.session.get(
-                url, headers=self._scrip_headers(), params=params, timeout=60,
+                url, headers=self._scrip_headers(), params=params, timeout=timeout,
             )
         except requests.RequestException as e:
             raise BrokerNetworkError(f"Kotak historical_data failed: {e}") from e

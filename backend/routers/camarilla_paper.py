@@ -68,6 +68,7 @@ class Book(BaseModel):
     last_fut: Optional[float] = None
     last_hhmm: Optional[int] = None
     note: str = ""
+    exit_rechecked: Optional[bool] = None   # on the day's bars, after 15:45; None: older record
     ma: Optional[str] = None    # agrees / neutral / against; None: not labelled (yet)
 
 

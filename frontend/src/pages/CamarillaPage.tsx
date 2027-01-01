@@ -488,6 +488,8 @@ export function CamarillaPage() {
             5-minute close beyond H4/L4 → 1 lot front-month future · stop H3/L3 · target
             H5/L5 · flat 15:20 · one trade a day per underlying · BANKNIFTY not entered more
             than 0.2% beyond the trigger · nothing entered below 1R from the entry price
+            · stocks: buys only with today's VWAP rising, and by more in the last 15 minutes
+            than in the 15 before; sells only with it falling, and faster; so nothing before 09:50
           </p>
         </div>
         {today && (
@@ -642,7 +644,12 @@ export function CamarillaPage() {
                   <TableCell className="text-right tabular-nums">
                     <FutSpot fut={b.exit_fut} spot={b.exit_index} at={b.exit_hhmm} />
                   </TableCell>
-                  <TableCell>{b.exit_reason ?? (b.note || "—")}</TableCell>
+                  <TableCell title={b.note}>
+                    {b.exit_reason ? `${b.exit_reason}${b.note ? " *" : ""}` : (b.note || "—")}
+                    {b.exit_rechecked === false && (
+                      <div className="text-xs text-muted-foreground">not rechecked</div>
+                    )}
+                  </TableCell>
                   <TableCell className={cn("whitespace-nowrap text-right", pnlClass(b.net_inr))}>
                     {formatINR(b.net_inr)}
                   </TableCell>
@@ -658,7 +665,9 @@ export function CamarillaPage() {
           Days without a signal are not listed. Stop and target act on the spot price (the
           index, or the share price); their futures prices are estimates from the gap to spot at
           the entry. The trade is the future, so P&L follows the future and
-          can differ in sign from the spot move. Net is after brokerage, STT, charges and
+          can differ in sign from the spot move. After 15:45 every exit is checked against the
+          day's 5-minute highs and lows, and corrected if a stop or target was touched between
+          two polls; until then it says "not rechecked". * marks an exit with a note (hover to read it). Net is after brokerage, STT, charges and
           slippage.
         </p>
       </section>
