@@ -512,21 +512,37 @@ def test_a_whole_session_applies_the_limit_to_banknifty_only(monkeypatch, tmp_pa
     assert books["TCS"]["state"] == "NO_SIGNAL"
 
 
-def test_a_whole_session_applies_the_minimum_r_to_stocks_and_indexes(monkeypatch, tmp_path):
-    """NIFTY was bought at 0.70R on 2026-12-30, while stocks were being skipped
-    below 1R. A stock and an index that close under 1R are both skipped; an index
-    that closes just beyond H4 is still entered and rides to 15:20."""
-    late, early = (LV.h3 + LV.h5) / 2 + 5, LV.h4 + 5
-
-    def path(u, hhmm):
-        return LV.c if hhmm < 1000 else early if u == "BANKNIFTY" else late
-
-    rc, books, _ = _play(monkeypatch, tmp_path, _Session(path))
+def test_a_whole_session_needs_1_5r_for_stocks_and_1r_for_indexes(monkeypatch, tmp_path):
+    """Owner, 2027-01-01: 1.5R for stocks only. All three break out at the same
+    price, 1.25R: the indexes are entered and ride to 15:20, the stock is not."""
+    px = LV.h3 + (LV.h5 - LV.h3) / 2.25
+    rc, books, _ = _play(monkeypatch, tmp_path,
+                         _Session(lambda u, hhmm: LV.c if hhmm < 1000 else px))
     assert rc == 0
-    for u in ("TCS", "NIFTY"):
-        assert books[u]["state"] == "SKIPPED" and "minimum 1R" in books[u]["note"], u
-    assert books["BANKNIFTY"]["state"] == "CLOSED" and books["BANKNIFTY"]["entry_hhmm"] == 1000
-    assert books["BANKNIFTY"]["exit_reason"] == "TIME" and books["BANKNIFTY"]["exit_hhmm"] == 1520
+    assert books["TCS"]["state"] == "SKIPPED" and "1.25R" in books["TCS"]["note"]
+    assert "minimum 1.5R" in books["TCS"]["note"]
+    for u in ("NIFTY", "BANKNIFTY"):
+        assert books[u]["state"] == "CLOSED" and books[u]["entry_hhmm"] == 1000, books[u]["note"]
+
+
+def test_an_index_below_1r_is_still_not_entered(monkeypatch, tmp_path):
+    """NIFTY was bought at 0.70R on 2026-12-30."""
+    px = (LV.h3 + LV.h5) / 2 + 5
+    _, books, _ = _play(monkeypatch, tmp_path,
+                        _Session(lambda u, hhmm: LV.c if hhmm < 1000 else px))
+    assert books["NIFTY"]["state"] == "SKIPPED" and "minimum 1R" in books["NIFTY"]["note"]
+
+
+def test_a_book_restored_after_a_restart_keeps_the_stock_minimum(monkeypatch, tmp_path):
+    """A restart before the breakout must not let a stock in at 1.25R."""
+    monkeypatch.setattr(rp, "STATE_PATH", tmp_path / "state_path")
+    c = {"TCS": {"spot_key": "s", "fut_key": "f", "expiry": "2026-12-29"}}
+    b = cb.BreakoutBook("TCS", TODAY.isoformat(), LV, lot=10)
+    rp.write_state(TODAY, {"TCS": b}, c, {}, {"TCS": rp.PRE_OPEN}, "running", 15.0, {})
+    px = LV.h3 + (LV.h5 - LV.h3) / 2.25
+    _, books, _ = _play(monkeypatch, tmp_path,
+                        _Session(lambda u, hhmm: LV.c if hhmm < 1000 else px))
+    assert books["TCS"]["state"] == "SKIPPED" and "minimum 1.5R" in books["TCS"]["note"]
 
 
 def test_a_quote_outage_books_the_stop_once_from_history(monkeypatch, tmp_path):
@@ -535,7 +551,7 @@ def test_a_quote_outage_books_the_stop_once_from_history(monkeypatch, tmp_path):
     def path(u, hhmm):
         if u != "TCS" or hhmm < 1000:
             return LV.c
-        return 24100.0 if hhmm == 1100 else 24215.0
+        return 24100.0 if hhmm == 1100 else LV.h4 + 2
 
     s = _Session(path, outage=(1100, 1104))
     rc, books, n = _play(monkeypatch, tmp_path, s)
@@ -573,7 +589,7 @@ def test_an_open_trade_without_a_price_pages_and_still_gets_its_stop(monkeypatch
             s.dead = {"NFO:TCSFUT"}
         if u != "TCS" or hhmm < 1000:
             return LV.c
-        return 24215.0 if hhmm < 1200 else 24100.0           # through the stop at 12:00
+        return LV.h4 + 2 if hhmm < 1200 else 24100.0           # through the stop at 12:00
 
     s = _Session(path)
     pages, booked = [], {}
@@ -594,7 +610,7 @@ def test_a_backfill_does_not_lose_the_close_quoted_live(monkeypatch, tmp_path):
     stocks = [f"S{k:02d}" for k in range(60)]
 
     def path(u, hhmm):
-        return 24215.0 if u in stocks[40:] and hhmm >= 1105 else LV.c
+        return LV.h4 + 2 if u in stocks[40:] and hhmm >= 1105 else LV.c
 
     s = _Session(path, outage=(1059, 1105))
     s.names = ["NIFTY", "BANKNIFTY", *stocks]
@@ -746,7 +762,7 @@ def test_a_missing_bar_is_no_vwap_and_a_negative_volume_counts_as_zero():
 
 
 def _breaks_at(at, side=1):
-    px = LV.h4 + 5 if side > 0 else LV.l4 - 5
+    px = LV.h4 + 2 if side > 0 else LV.l4 - 2
     return lambda u, hhmm: LV.c if u != "TCS" or hhmm < at else px
 
 
@@ -766,7 +782,7 @@ def test_a_breakout_against_its_vwap_slope_is_not_entered(monkeypatch, tmp_path,
     """Price opens beyond the later breakout level, on volume, comes back, then
     breaks out on almost none: VWAP is still moving the other way."""
     far = LV.c + side * 700
-    px = LV.h4 + 5 if side > 0 else LV.l4 - 5
+    px = LV.h4 + 2 if side > 0 else LV.l4 - 2
 
     def path(u, hhmm):
         return LV.c if u != "TCS" else far if hhmm <= 915 else LV.c if hhmm < 1000 else px
@@ -783,7 +799,7 @@ def test_a_breakout_against_its_vwap_slope_is_not_entered(monkeypatch, tmp_path,
 @pytest.mark.parametrize("side", [1, -1])
 def test_a_vwap_moving_the_right_way_but_slowing_is_not_entered(monkeypatch, tmp_path, side):
     """Owner, 2027-01-01: V(T) - V(T-15) must beat V(T-15) - V(T-30)."""
-    mid, px = LV.c + side * 90, LV.c + side * (LV.h4 + 5 - LV.c)
+    mid, px = LV.c + side * 90, LV.c + side * (LV.h4 + 2 - LV.c)
 
     def path(u, hhmm):
         return LV.c if u != "TCS" or hhmm < 940 else mid if hhmm < 1000 else px
@@ -812,7 +828,7 @@ def test_the_first_signal_with_a_slope_is_09_50(monkeypatch, tmp_path):
 def test_the_indexes_enter_without_the_vwap_rule(monkeypatch, tmp_path):
     """Owner, 2027-01-01: stocks only. The same 09:25 breakout is taken on NIFTY
     and refused on a stock, and the index costs no history call."""
-    s = _Session(lambda u, hhmm: LV.c if u == "BANKNIFTY" or hhmm < 925 else LV.h4 + 5)
+    s = _Session(lambda u, hhmm: LV.c if u == "BANKNIFTY" or hhmm < 925 else LV.h4 + 2)
     _, books, _ = _play(monkeypatch, tmp_path, s)
     assert books["NIFTY"]["state"] == "CLOSED" and books["NIFTY"]["entry_hhmm"] == 925
     assert books["TCS"]["state"] == "SKIPPED" and "before 09:50" in books["TCS"]["note"]
@@ -851,7 +867,7 @@ def test_a_stop_touched_between_polls_is_rebooked_after_the_close(monkeypatch, t
     """POWERGRID, 2026-12-31: 268.05 traded against a 268.15 stop, no poll saw it,
     and the paper trade was booked as a small win at 15:20."""
     s = _Session(_breaks_at(1000))
-    s.wick = {("TCS", 1140): (LV.h4 + 5, LV.h3 - 1)}
+    s.wick = {("TCS", 1140): (LV.h4 + 2, LV.h3 - 1)}
     rc, books, n = _play(monkeypatch, tmp_path, s)
     b = books["TCS"]
     assert rc == 0 and (b["exit_reason"], b["exit_hhmm"]) == ("STOP", 1135)
@@ -884,7 +900,7 @@ def test_a_trade_without_its_bars_is_asked_again_then_left_marked(monkeypatch, t
     for k, (until, checked) in enumerate((((15, 45, 10), True), ((23, 0, 0), False))):
         (tmp_path / str(k)).mkdir()
         s = _Session(_breaks_at(1000))
-        s.wick = {("TCS", 1140): (LV.h4 + 5, LV.h3 - 1)}
+        s.wick = {("TCS", 1140): (LV.h4 + 2, LV.h3 - 1)}
         s.history_fails = lambda name, t: rp.datetime(2026, 12, 7, 15, 45) <= t < rp.datetime(
             2026, 12, 7, *until)
         rc, books, _ = _play(monkeypatch, tmp_path / str(k), s)
@@ -896,7 +912,7 @@ def test_a_runner_stopped_before_15_45_leaves_the_mark_and_a_later_run_checks(mo
                                                                             tmp_path):
     """The stop at 11:35 was missed by the polls; the operator deployed at 15:30."""
     s = _Session(_breaks_at(1000))
-    s.wick = {("TCS", 1140): (LV.h4 + 5, LV.h3 - 1)}
+    s.wick = {("TCS", 1140): (LV.h4 + 2, LV.h3 - 1)}
     real = rp.recheck_exits
     monkeypatch.setattr(rp, "recheck_exits", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
     rc, books, _ = _play(monkeypatch, tmp_path, s)
@@ -933,7 +949,7 @@ def test_the_days_own_run_takes_up_an_earlier_days_trade(monkeypatch, tmp_path):
 def test_open_trades_are_still_priced_while_many_vwaps_are_fetched(monkeypatch, tmp_path):
     """30 stocks break out on one close. One history call is a second, so one
     after the other left an open trade without a stop for half a minute."""
-    s = _Session(lambda u, hhmm: LV.c if hhmm < (935 if u == "NIFTY" else 1000) else LV.h4 + 5)
+    s = _Session(lambda u, hhmm: LV.c if hhmm < (935 if u == "NIFTY" else 1000) else LV.h4 + 2)
     s.names = ["NIFTY"] + [f"S{k}" for k in range(30)]
     s.history_s = 1.0
     quotes, real = [], s.quote
@@ -948,7 +964,7 @@ def test_open_trades_are_still_priced_while_many_vwaps_are_fetched(monkeypatch, 
 
 def test_a_hung_history_service_holds_up_one_short_call_per_poll(monkeypatch, tmp_path):
     from core.broker.errors import BrokerNetworkError
-    s = _Session(lambda u, hhmm: LV.c if hhmm < (935 if u == "NIFTY" else 1000) else LV.h4 + 5)
+    s = _Session(lambda u, hhmm: LV.c if hhmm < (935 if u == "NIFTY" else 1000) else LV.h4 + 2)
     s.names = ["NIFTY"] + [f"S{k}" for k in range(10)]
     real, asked, between = s.historical_data, [], [0]      # calls between two quote polls
 
@@ -990,7 +1006,7 @@ def test_a_signal_bar_still_forming_in_the_history_is_not_used(monkeypatch, tmp_
     """PR #44's second review: the history can be a little behind the clock, and
     lists the unfinished bar. Its volume here would turn the decision round."""
     def path(u, hhmm):
-        return LV.c if u != "TCS" or hhmm < 940 else LV.c + 90 if hhmm < 1000 else LV.h4 + 5
+        return LV.c if u != "TCS" or hhmm < 940 else LV.c + 90 if hhmm < 1000 else LV.h4 + 2
 
     s = _Session(path)
     s.volume = lambda u, hhmm: 1000 if hhmm == 945 else 10      # slowing, once 10:00 is final
@@ -1003,7 +1019,7 @@ def test_a_rate_limit_stops_every_vwap_call_for_a_while(monkeypatch, tmp_path):
     """The live pair runners share the quota: 30 names each retrying on their own
     clock kept the requests coming (PR #44's second review)."""
     from core.broker.errors import BrokerNetworkError
-    s = _Session(lambda u, hhmm: LV.c if hhmm < (935 if u == "NIFTY" else 1000) else LV.h4 + 5)
+    s = _Session(lambda u, hhmm: LV.c if hhmm < (935 if u == "NIFTY" else 1000) else LV.h4 + 2)
     s.names = ["NIFTY"] + [f"S{k}" for k in range(30)]
     real, asked, quotes, quote = s.historical_data, [], [], s.quote
 
@@ -1029,9 +1045,9 @@ def test_a_stop_during_the_recheck_saves_what_was_rebooked_and_ends(monkeypatch,
     runs read the ledger only (PR #44's second review)."""
     from runners import label_camarilla_ma as lm
     monkeypatch.setattr(lm, "label_ledger", lambda *a: pytest.fail("the run was told to stop"))
-    s = _Session(lambda u, hhmm: LV.c if u != "TCS" and u != "INFY" or hhmm < 1000 else LV.h4 + 5)
+    s = _Session(lambda u, hhmm: LV.c if u != "TCS" and u != "INFY" or hhmm < 1000 else LV.h4 + 2)
     s.names = ["NIFTY", "TCS", "INFY"]
-    s.wick = {(u, 1140): (LV.h4 + 5, LV.h3 - 1) for u in ("TCS", "INFY")}
+    s.wick = {(u, 1140): (LV.h4 + 2, LV.h3 - 1) for u in ("TCS", "INFY")}
     real, calls = s.historical_data, []
 
     def stop_at_the_second(*a, **k):

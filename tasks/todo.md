@@ -1,3 +1,14 @@
+# Camarilla paper: 1.5R minimum for stocks — 2027-01-01
+
+Owner: 1.5R for stocks, the indexes stay at 1R. From the same session as the VWAP rule.
+
+- [x] `min_entry_r(u)`; page text and docs.
+- Backtest (stocks, Jul 2024 - Dec 2025, with the VWAP rule): -6.3 bp a trade after costs
+  at 1.5R on 1,334 trades, -7.0 at 1R on 3,551. Both lose; the difference is within chance.
+- Paper, stocks 28 Dec - 1 Jan: 28 trades, -Rs 13,785 at 1.5R; 69 trades, -Rs 55,098 at 1R.
+- At the trigger itself an entry is about 1.63R, so few signals qualify.
+- Two stock rules now start on the same day: their effects cannot be told apart.
+
 # Camarilla paper: today's VWAP slope at the entry, missed exits — 2026-12-31
 
 Owner asked for both. The slope, final form 2027-01-01, today's bars only, stocks only:
